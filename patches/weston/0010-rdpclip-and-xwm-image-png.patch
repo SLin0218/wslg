@@ -1,0 +1,368 @@
+diff --git a/libweston/backend-rdp/meson.build b/libweston/backend-rdp/meson.build
+index 61906bfc..20d89d0c 100644
+--- a/libweston/backend-rdp/meson.build
++++ b/libweston/backend-rdp/meson.build
+@@ -53,6 +53,7 @@ deps_rdp = [
+ 	dep_frdp_server,
+ 	dep_wpr,
+ 	dep_rdpapplist,
++	dependency('libpng'),
+ ]
+ 
+ dep_openssl = dependency('openssl', version: '>= 1.1.1', required: false)
+diff --git a/libweston/backend-rdp/rdpclip.c b/libweston/backend-rdp/rdpclip.c
+index 0f89eaaa..29484a38 100644
+--- a/libweston/backend-rdp/rdpclip.c
++++ b/libweston/backend-rdp/rdpclip.c
+@@ -34,6 +34,7 @@
+ #include <fcntl.h>
+ #include <linux/input.h>
+ #include <stdio.h>
++#include <png.h>
+ 
+ #include "rdp.h"
+ #include "rdpclip-fd.h"
+@@ -44,6 +45,7 @@
+    Registered clipboard formats are identified by values in the range 0xC000 through 0xFFFF. */
+ #define CF_PRIVATE_RTF  49309 /* fake format ID for "Rich Text Format". */
+ #define CF_PRIVATE_HTML 49405 /* fake format ID for "HTML Format".*/
++#define CF_PRIVATE_PNG  49406 /* fake format ID for "PNG".*/
+ 
+ 					       /*          1           2           3           4         5         6           7         8      */
+ 					       /*01234567890 1 2345678901234 5 67890123456 7 89012345678901234567890 1 234567890123456789012 3 4*/
+@@ -81,6 +83,9 @@ clipboard_process_text_raw(struct rdp_clipboard_data_source *source, bool is_sen
+ static bool
+ clipboard_process_bmp(struct rdp_clipboard_data_source *source , bool is_send);
+ 
++static bool
++clipboard_process_png(struct rdp_clipboard_data_source *source, bool is_send);
++
+ static bool
+ clipboard_process_html(struct rdp_clipboard_data_source *source, bool is_send);
+ 
+@@ -91,6 +96,7 @@ struct rdp_clipboard_supported_format clipboard_supported_formats[] = {
+ 	{ CF_UNICODETEXT,  NULL,               "text/plain;charset=utf-8", clipboard_process_text_utf8 },
+ 	{ CF_TEXT,         NULL,               "STRING",                   clipboard_process_text_raw  },
+ 	{ CF_DIB,          NULL,               "image/bmp",                clipboard_process_bmp       },
++	{ CF_PRIVATE_PNG,  "PNG",              "image/png",                clipboard_process_png       },
+ 	{ CF_PRIVATE_RTF,  "Rich Text Format", "text/rtf",                 clipboard_process_text_raw  },
+ 	{ CF_PRIVATE_HTML, "HTML Format",      "text/html",                clipboard_process_html      },
+ };
+@@ -321,6 +327,163 @@ clipboard_process_text_raw(struct rdp_clipboard_data_source *source, bool is_sen
+ /* TODO: This doesn't work for converting HTML from Firefox in Wayland mode to Windows in certain cases,
+    because Firefox sends "<meta http-equiv="content-type" content="text/html; charset=utf-8">...", thus
+    this needs to property strip meta header and convert to the Windows clipboard style HTML. */
++static void
++clipboard_png_write_cb(png_structp png_ptr, png_bytep data, png_size_t length)
++{
++	struct wl_array *out = (struct wl_array *)png_get_io_ptr(png_ptr);
++	void *dst = wl_array_add(out, length);
++	if (!dst)
++		png_error(png_ptr, "out of memory");
++	memcpy(dst, data, length);
++}
++
++static void
++clipboard_png_flush_cb(png_structp png_ptr)
++{
++	(void)png_ptr;
++}
++
++static bool
++clipboard_process_png(struct rdp_clipboard_data_source *source, bool is_send)
++{
++	static const uint8_t png_sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
++	BITMAPINFOHEADER *bmih;
++	uint32_t color_table_size = 0;
++	size_t pixel_offset;
++	int32_t width, height;
++	bool top_down;
++	uint16_t bpp;
++	size_t src_stride;
++	const uint8_t *pixels;
++	volatile bool force_opaque = false;
++	struct wl_array png_out;
++	png_structp png_ptr = NULL;
++	png_infop info_ptr = NULL;
++	uint8_t *volatile row_buf = NULL;
++	int32_t y;
++
++	assert(!source->is_data_processed);
++
++	/* Linux -> Windows or Windows native PNG: pass through directly */
++	if (is_send ||
++	    (source->data_contents.size >= sizeof(png_sig) &&
++	     memcmp(source->data_contents.data, png_sig, sizeof(png_sig)) == 0)) {
++		source->is_data_processed = true;
++		source->processed_data_start = source->data_contents.data;
++		source->processed_data_size = source->data_contents.size;
++		source->processed_data_is_send = is_send;
++		return true;
++	}
++
++	/* Windows CF_DIB -> Linux image/png */
++	if (source->data_contents.size <= sizeof(*bmih))
++		return false;
++
++	bmih = (BITMAPINFOHEADER *)source->data_contents.data;
++	if (bmih->biSize < sizeof(*bmih) || bmih->biWidth <= 0 || bmih->biHeight == 0)
++		return false;
++
++	width = bmih->biWidth;
++	height = abs(bmih->biHeight);
++	top_down = (bmih->biHeight < 0);
++	bpp = bmih->biBitCount;
++
++	if (width > 16384 || height > 16384)
++		return false;
++	if (bpp != 24 && bpp != 32)
++		return false;
++	if (bmih->biCompression != BI_RGB && bmih->biCompression != BI_BITFIELDS)
++		return false;
++
++	if (bmih->biCompression == BI_BITFIELDS && bmih->biSize == sizeof(*bmih))
++		color_table_size = sizeof(RGBQUAD) * 3;
++	else
++		color_table_size = sizeof(RGBQUAD) * bmih->biClrUsed;
++
++	pixel_offset = (size_t)bmih->biSize + color_table_size;
++	src_stride = DIB_WIDTH_BYTES((size_t)width * bpp);
++	if (source->data_contents.size < pixel_offset + src_stride * (size_t)height)
++		return false;
++
++	pixels = (const uint8_t *)source->data_contents.data + pixel_offset;
++
++	/* Windows 32-bit BI_RGB DIB screenshots often leave alpha=0; detect and make opaque */
++	if (bpp == 32) {
++		force_opaque = true;
++		for (y = 0; y < height && force_opaque; y++) {
++			const uint8_t *row = pixels + (size_t)y * src_stride;
++			for (int32_t x = 0; x < width; x++) {
++				if (row[x * 4 + 3] != 0) {
++					force_opaque = false;
++					break;
++				}
++			}
++		}
++	}
++
++	wl_array_init(&png_out);
++	row_buf = malloc((size_t)width * (bpp == 32 ? 4 : 3));
++	if (!row_buf)
++		goto error_return;
++
++	png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
++	if (!png_ptr)
++		goto error_return;
++
++	info_ptr = png_create_info_struct(png_ptr);
++	if (!info_ptr)
++		goto error_return;
++
++	if (setjmp(png_jmpbuf(png_ptr)))
++		goto error_return;
++
++	png_set_write_fn(png_ptr, &png_out, clipboard_png_write_cb, clipboard_png_flush_cb);
++	png_set_compression_level(png_ptr, 1);
++	png_set_IHDR(png_ptr, info_ptr, (png_uint_32)width, (png_uint_32)height, 8,
++	             bpp == 32 ? PNG_COLOR_TYPE_RGBA : PNG_COLOR_TYPE_RGB,
++	             PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
++	png_write_info(png_ptr, info_ptr);
++
++	for (y = 0; y < height; y++) {
++		size_t src_y = top_down ? (size_t)y : (size_t)(height - 1 - y);
++		const uint8_t *src_row = pixels + src_y * src_stride;
++		if (bpp == 32) {
++			for (int32_t x = 0; x < width; x++) {
++				row_buf[x * 4 + 0] = src_row[x * 4 + 2];
++				row_buf[x * 4 + 1] = src_row[x * 4 + 1];
++				row_buf[x * 4 + 2] = src_row[x * 4 + 0];
++				row_buf[x * 4 + 3] = force_opaque ? 0xFF : src_row[x * 4 + 3];
++			}
++		} else {
++			for (int32_t x = 0; x < width; x++) {
++				row_buf[x * 3 + 0] = src_row[x * 3 + 2];
++				row_buf[x * 3 + 1] = src_row[x * 3 + 1];
++				row_buf[x * 3 + 2] = src_row[x * 3 + 0];
++			}
++		}
++		png_write_row(png_ptr, row_buf);
++	}
++
++	png_write_end(png_ptr, info_ptr);
++	png_destroy_write_struct(&png_ptr, &info_ptr);
++	free(row_buf);
++
++	wl_array_release(&source->data_contents);
++	source->data_contents = png_out;
++	source->is_data_processed = true;
++	source->processed_data_start = source->data_contents.data;
++	source->processed_data_size = source->data_contents.size;
++	source->processed_data_is_send = is_send;
++	return true;
++
++error_return:
++	if (png_ptr)
++		png_destroy_write_struct(&png_ptr, info_ptr ? &info_ptr : NULL);
++	free(row_buf);
++	wl_array_release(&png_out);
++	return false;
++}
++
+ static bool
+ clipboard_process_html(struct rdp_clipboard_data_source *source, bool is_send)
+ {
+@@ -1661,6 +1824,28 @@ clipboard_client_format_list(CliprdrServerContext *context, const CLIPRDR_FORMAT
+ 		}
+ 	}
+ 
++	{
++		int bmp_index = clipboard_find_supported_format_by_mime_type("image/bmp");
++		int png_index = clipboard_find_supported_format_by_mime_type("image/png");
++		if (bmp_index >= 0 && png_index >= 0 &&
++		    source->client_format_id_table[bmp_index] != 0 &&
++		    source->client_format_id_table[png_index] == 0) {
++			source->client_format_id_table[png_index] = source->client_format_id_table[bmp_index];
++			s = strdup("image/png");
++			if (s) {
++				p = wl_array_add(&source->base.mime_types, sizeof *p);
++				if (p) {
++					*p = s;
++					rdp_debug_clipboard(b, "Client: %s (%p:%s) synthesized image/png from CF_DIB\n",
++					                    __func__, source,
++					                    clipboard_data_source_state_to_string(source));
++				} else {
++					free(s);
++				}
++			}
++		}
++	}
++
+ 	if (formatList->numFormats != 0 &&
+ 	    source->base.mime_types.size == 0) {
+ 		rdp_debug_clipboard(b, "Client: %s (%p:%s) no formats are supported\n",
+diff --git a/xwayland/selection.c b/xwayland/selection.c
+index f81fe454..a2c4619e 100644
+--- a/xwayland/selection.c
++++ b/xwayland/selection.c
+@@ -179,6 +179,18 @@ data_source_send(struct weston_data_source *base,
+ 
+ 		xcb_flush(wm->conn);
+ 
++		fcntl(fd, F_SETFL, O_WRONLY | O_NONBLOCK);
++		wm->data_source_fd = fd;
++	} else if (strcmp(mime_type, "image/png") == 0) {
++		xcb_convert_selection(wm->conn,
++				      wm->selection_window,
++				      wm->atom.clipboard,
++				      wm->atom.image_png,
++				      wm->atom.wl_selection,
++				      XCB_TIME_CURRENT_TIME);
++
++		xcb_flush(wm->conn);
++
+ 		fcntl(fd, F_SETFL, O_WRONLY | O_NONBLOCK);
+ 		wm->data_source_fd = fd;
+ 	}
+@@ -251,6 +263,10 @@ weston_wm_get_selection_targets(struct weston_wm *wm)
+ 			p = wl_array_add(&source->base.mime_types, sizeof *p);
+ 			if (p)
+ 				*p = strdup("text/plain;charset=utf-8");
++		} else if (value[i] == wm->atom.image_png) {
++			p = wl_array_add(&source->base.mime_types, sizeof *p);
++			if (p)
++				*p = strdup("image/png");
+ 		}
+ 	}
+ 
+@@ -343,14 +359,36 @@ weston_wm_send_selection_notify(struct weston_wm *wm, xcb_atom_t property)
+ static void
+ weston_wm_send_targets(struct weston_wm *wm)
+ {
+-	xcb_atom_t targets[] = {
+-		wm->atom.timestamp,
+-		wm->atom.targets,
+-		wm->atom.utf8_string,
+-		/* wm->atom.compound_text, */
+-		wm->atom.text,
+-		/* wm->atom.string */
+-	};
++	struct weston_seat *seat = weston_wm_pick_seat(wm);
++	xcb_atom_t targets[8];
++	uint32_t count = 0;
++	bool has_text = false;
++	bool has_png = false;
++
++	targets[count++] = wm->atom.timestamp;
++	targets[count++] = wm->atom.targets;
++
++	if (seat && seat->selection_data_source) {
++		char **p;
++		wl_array_for_each(p, &seat->selection_data_source->mime_types) {
++			if (strcmp(*p, "text/plain;charset=utf-8") == 0 ||
++			    strcmp(*p, "STRING") == 0 ||
++			    strcmp(*p, "UTF8_STRING") == 0)
++				has_text = true;
++			else if (strcmp(*p, "image/png") == 0)
++				has_png = true;
++		}
++	} else {
++		has_text = true;
++	}
++
++	if (has_text) {
++		targets[count++] = wm->atom.utf8_string;
++		targets[count++] = wm->atom.text;
++	}
++	if (has_png) {
++		targets[count++] = wm->atom.image_png;
++	}
+ 
+ 	xcb_change_property(wm->conn,
+ 			    XCB_PROP_MODE_REPLACE,
+@@ -358,7 +396,7 @@ weston_wm_send_targets(struct weston_wm *wm)
+ 			    wm->selection_request.property,
+ 			    XCB_ATOM_ATOM,
+ 			    32, /* format */
+-			    ARRAY_LENGTH(targets), targets);
++			    count, targets);
+ 
+ 	weston_wm_send_selection_notify(wm, wm->selection_request.property);
+ }
+@@ -629,8 +667,11 @@ weston_wm_handle_selection_request(struct weston_wm *wm,
+ 		   selection_request->target == wm->atom.text) {
+ 		weston_wm_send_data(wm, wm->atom.utf8_string,
+ 				  "text/plain;charset=utf-8");
++	} else if (selection_request->target == wm->atom.image_png) {
++		weston_wm_send_data(wm, wm->atom.image_png,
++				  "image/png");
+ 	} else {
+-		weston_log("can only handle UTF8_STRING targets...\n");
++		weston_log("can only handle UTF8_STRING/image/png targets...\n");
+ 		weston_wm_send_selection_notify(wm, XCB_ATOM_NONE);
+ 	}
+ }
+diff --git a/xwayland/window-manager.c b/xwayland/window-manager.c
+index 69397efe..d5230ddf 100644
+--- a/xwayland/window-manager.c
++++ b/xwayland/window-manager.c
+@@ -2856,6 +2856,7 @@ weston_wm_get_resources(struct weston_wm *wm)
+ 		{ "CLIPBOARD_MANAGER",	F(atom.clipboard_manager) },
+ 		{ "TARGETS",		F(atom.targets) },
+ 		{ "UTF8_STRING",	F(atom.utf8_string) },
++		{ "image/png",		F(atom.image_png) },
+ 		{ "_WL_SELECTION",	F(atom.wl_selection) },
+ 		{ "INCR",		F(atom.incr) },
+ 		{ "TIMESTAMP",		F(atom.timestamp) },
+diff --git a/xwayland/xwayland.h b/xwayland/xwayland.h
+index 6bc4e3a9..5afbf856 100644
+--- a/xwayland/xwayland.h
++++ b/xwayland/xwayland.h
+@@ -142,6 +142,7 @@ struct weston_wm {
+ 		xcb_atom_t		 clipboard_manager;
+ 		xcb_atom_t		 targets;
+ 		xcb_atom_t		 utf8_string;
++		xcb_atom_t		 image_png;
+ 		xcb_atom_t		 wl_selection;
+ 		xcb_atom_t		 incr;
+ 		xcb_atom_t		 timestamp;
