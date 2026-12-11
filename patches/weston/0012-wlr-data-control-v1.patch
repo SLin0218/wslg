@@ -1,0 +1,844 @@
+diff --git a/libweston/compositor.c b/libweston/compositor.c
+index c3e4bd78..795e101c 100644
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -7531,6 +7531,7 @@ weston_compositor_create(struct wl_display *display,
+ 	weston_compositor_stack_plane(ec, &ec->primary_plane, NULL);
+ 
+ 	wl_data_device_manager_init(ec->wl_display);
++	weston_data_control_manager_init(ec->wl_display);
+ 
+ 	wl_display_init_shm(ec->wl_display);
+ 
+diff --git a/libweston/data-control.c b/libweston/data-control.c
+new file mode 100644
+index 00000000..e825b230
+--- /dev/null
++++ b/libweston/data-control.c
+@@ -0,0 +1,497 @@
++/*
++ * Copyright © 2026 WSLg Contributors
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining
++ * a copy of this software and associated documentation files (the
++ * "Software"), to deal in the Software without restriction, including
++ * without limitation the rights to use, copy, modify, merge, publish,
++ * distribute, sublicense, and/or sell copies of the Software, and to
++ * permit persons to whom the Software is furnished to do so, subject to
++ * the following conditions:
++ *
++ * The above copyright notice and this permission notice (including the
++ * next paragraph) shall be included in all copies or substantial
++ * portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
++ * NONINFRINGEMENT.  IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
++ * BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
++ * ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++ * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++#include "config.h"
++
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include <libweston/libweston.h>
++#include "libweston-internal.h"
++#include "shared/helpers.h"
++#include "wlr-data-control-unstable-v1-server-protocol.h"
++
++struct weston_data_control_source {
++	struct weston_data_source base;
++	struct wl_resource *resource;
++	struct weston_seat *seat;
++	bool used;
++};
++
++struct weston_data_control_offer {
++	struct wl_resource *resource;
++	struct weston_data_source *source;
++	struct wl_listener source_destroy_listener;
++};
++
++struct weston_data_control_device {
++	struct wl_resource *resource;
++	struct weston_seat *seat;
++	struct wl_listener selection_listener;
++	struct wl_listener seat_destroy_listener;
++};
++
++/* --- zwlr_data_control_offer_v1 --- */
++
++static void
++data_control_offer_source_destroy(struct wl_listener *listener, void *data)
++{
++	struct weston_data_control_offer *offer =
++		container_of(listener, struct weston_data_control_offer,
++			     source_destroy_listener);
++
++	offer->source = NULL;
++}
++
++static void
++data_control_offer_receive(struct wl_client *client,
++			   struct wl_resource *resource,
++			   const char *mime_type,
++			   int32_t fd)
++{
++	struct weston_data_control_offer *offer =
++		wl_resource_get_user_data(resource);
++
++	if (offer && offer->source) {
++		offer->source->send(offer->source, mime_type, fd);
++	} else {
++		close(fd);
++	}
++}
++
++static void
++data_control_offer_destroy_request(struct wl_client *client,
++				   struct wl_resource *resource)
++{
++	wl_resource_destroy(resource);
++}
++
++static const struct zwlr_data_control_offer_v1_interface
++data_control_offer_implementation = {
++	.receive = data_control_offer_receive,
++	.destroy = data_control_offer_destroy_request,
++};
++
++static void
++destroy_data_control_offer(struct wl_resource *resource)
++{
++	struct weston_data_control_offer *offer =
++		wl_resource_get_user_data(resource);
++
++	if (!offer)
++		return;
++
++	if (offer->source)
++		wl_list_remove(&offer->source_destroy_listener.link);
++	free(offer);
++}
++
++static struct wl_resource *
++data_control_send_offer(struct weston_data_control_device *device,
++			struct weston_data_source *source)
++{
++	struct weston_data_control_offer *offer;
++	struct wl_client *client = wl_resource_get_client(device->resource);
++	char **p;
++
++	offer = zalloc(sizeof *offer);
++	if (!offer)
++		return NULL;
++
++	offer->resource = wl_resource_create(client,
++					     &zwlr_data_control_offer_v1_interface,
++					     1, 0);
++	if (!offer->resource) {
++		free(offer);
++		return NULL;
++	}
++
++	wl_resource_set_implementation(offer->resource,
++				       &data_control_offer_implementation,
++				       offer, destroy_data_control_offer);
++
++	offer->source = source;
++	offer->source_destroy_listener.notify = data_control_offer_source_destroy;
++	wl_signal_add(&source->destroy_signal, &offer->source_destroy_listener);
++
++	zwlr_data_control_device_v1_send_data_offer(device->resource,
++						    offer->resource);
++
++	wl_array_for_each(p, &source->mime_types)
++		zwlr_data_control_offer_v1_send_offer(offer->resource, *p);
++
++	return offer->resource;
++}
++
++/* --- zwlr_data_control_source_v1 --- */
++
++static void
++data_control_source_accept(struct weston_data_source *source,
++			   uint32_t time, const char *mime_type)
++{
++	(void)source;
++	(void)time;
++	(void)mime_type;
++}
++
++static void
++data_control_source_send(struct weston_data_source *base,
++			 const char *mime_type, int32_t fd)
++{
++	struct weston_data_control_source *source =
++		container_of(base, struct weston_data_control_source, base);
++
++	if (source->resource) {
++		zwlr_data_control_source_v1_send_send(source->resource,
++						      mime_type, fd);
++	}
++	close(fd);
++}
++
++static void
++data_control_source_cancel(struct weston_data_source *base)
++{
++	struct weston_data_control_source *source =
++		container_of(base, struct weston_data_control_source, base);
++
++	source->seat = NULL;
++	if (source->resource)
++		zwlr_data_control_source_v1_send_cancelled(source->resource);
++}
++
++static void
++data_control_source_offer(struct wl_client *client,
++			  struct wl_resource *resource,
++			  const char *mime_type)
++{
++	struct weston_data_control_source *source =
++		wl_resource_get_user_data(resource);
++	char **p;
++
++	if (source->used) {
++		wl_resource_post_error(resource,
++				       ZWLR_DATA_CONTROL_SOURCE_V1_ERROR_INVALID_OFFER,
++				       "cannot offer mime type after source is used");
++		return;
++	}
++
++	p = wl_array_add(&source->base.mime_types, sizeof *p);
++	if (!p) {
++		wl_resource_post_no_memory(resource);
++		return;
++	}
++	*p = strdup(mime_type);
++	if (!*p) {
++		source->base.mime_types.size -= sizeof *p;
++		wl_resource_post_no_memory(resource);
++	}
++}
++
++static void
++data_control_source_destroy_request(struct wl_client *client,
++				    struct wl_resource *resource)
++{
++	wl_resource_destroy(resource);
++}
++
++static const struct zwlr_data_control_source_v1_interface
++data_control_source_implementation = {
++	.offer = data_control_source_offer,
++	.destroy = data_control_source_destroy_request,
++};
++
++static void
++destroy_data_control_source(struct wl_resource *resource)
++{
++	struct weston_data_control_source *source =
++		wl_resource_get_user_data(resource);
++	char **p;
++
++	if (!source)
++		return;
++
++	source->resource = NULL;
++
++	if (source->seat && source->seat->selection_data_source == &source->base) {
++		struct weston_seat *seat = source->seat;
++		source->seat = NULL;
++		weston_seat_set_selection(seat, NULL,
++					  wl_display_next_serial(seat->compositor->wl_display));
++	}
++
++	wl_signal_emit(&source->base.destroy_signal, &source->base);
++
++	wl_array_for_each(p, &source->base.mime_types)
++		free(*p);
++	wl_array_release(&source->base.mime_types);
++
++	free(source);
++}
++
++/* --- zwlr_data_control_device_v1 --- */
++
++static void
++data_control_device_send_selection(struct weston_data_control_device *device)
++{
++	struct wl_resource *offer_res = NULL;
++
++	if (!device->seat)
++		return;
++
++	if (device->seat->selection_data_source)
++		offer_res = data_control_send_offer(device,
++						    device->seat->selection_data_source);
++
++	zwlr_data_control_device_v1_send_selection(device->resource, offer_res);
++}
++
++static void
++data_control_device_selection_notify(struct wl_listener *listener, void *data)
++{
++	struct weston_data_control_device *device =
++		container_of(listener, struct weston_data_control_device,
++			     selection_listener);
++
++	data_control_device_send_selection(device);
++}
++
++static void
++data_control_device_seat_destroy(struct wl_listener *listener, void *data)
++{
++	struct weston_data_control_device *device =
++		container_of(listener, struct weston_data_control_device,
++			     seat_destroy_listener);
++
++	wl_list_remove(&device->selection_listener.link);
++	wl_list_remove(&device->seat_destroy_listener.link);
++	device->seat = NULL;
++	zwlr_data_control_device_v1_send_finished(device->resource);
++}
++
++static void
++data_control_device_set_selection(struct wl_client *client,
++				  struct wl_resource *resource,
++				  struct wl_resource *source_resource)
++{
++	struct weston_data_control_device *device =
++		wl_resource_get_user_data(resource);
++	struct weston_data_control_source *source = NULL;
++	uint32_t serial;
++
++	if (!device->seat)
++		return;
++
++	if (source_resource) {
++		source = wl_resource_get_user_data(source_resource);
++		if (source->used) {
++			wl_resource_post_error(resource,
++					       ZWLR_DATA_CONTROL_DEVICE_V1_ERROR_USED_SOURCE,
++					       "source given to set_selection was already used");
++			return;
++		}
++		source->used = true;
++		source->seat = device->seat;
++	}
++
++	serial = wl_display_next_serial(device->seat->compositor->wl_display);
++	weston_seat_set_selection(device->seat,
++				  source ? &source->base : NULL,
++				  serial);
++}
++
++static void
++data_control_device_set_primary_selection(struct wl_client *client,
++					  struct wl_resource *resource,
++					  struct wl_resource *source_resource)
++{
++	if (source_resource) {
++		struct weston_data_control_source *source =
++			wl_resource_get_user_data(source_resource);
++		if (source->used) {
++			wl_resource_post_error(resource,
++					       ZWLR_DATA_CONTROL_DEVICE_V1_ERROR_USED_SOURCE,
++					       "source given to set_primary_selection was already used");
++			return;
++		}
++		source->used = true;
++		zwlr_data_control_source_v1_send_cancelled(source_resource);
++	}
++}
++
++static void
++data_control_device_destroy_request(struct wl_client *client,
++				    struct wl_resource *resource)
++{
++	wl_resource_destroy(resource);
++}
++
++static const struct zwlr_data_control_device_v1_interface
++data_control_device_implementation = {
++	.set_selection = data_control_device_set_selection,
++	.destroy = data_control_device_destroy_request,
++	.set_primary_selection = data_control_device_set_primary_selection,
++};
++
++static void
++destroy_data_control_device(struct wl_resource *resource)
++{
++	struct weston_data_control_device *device =
++		wl_resource_get_user_data(resource);
++
++	if (!device)
++		return;
++
++	if (device->seat) {
++		wl_list_remove(&device->selection_listener.link);
++		wl_list_remove(&device->seat_destroy_listener.link);
++	}
++	free(device);
++}
++
++/* --- zwlr_data_control_manager_v1 --- */
++
++static void
++data_control_manager_create_data_source(struct wl_client *client,
++					struct wl_resource *resource,
++					uint32_t id)
++{
++	struct weston_data_control_source *source;
++
++	source = zalloc(sizeof *source);
++	if (!source) {
++		wl_resource_post_no_memory(resource);
++		return;
++	}
++
++	source->resource = wl_resource_create(client,
++					      &zwlr_data_control_source_v1_interface,
++					      1, id);
++	if (!source->resource) {
++		free(source);
++		wl_resource_post_no_memory(resource);
++		return;
++	}
++
++	wl_signal_init(&source->base.destroy_signal);
++	wl_array_init(&source->base.mime_types);
++	source->base.accept = data_control_source_accept;
++	source->base.send = data_control_source_send;
++	source->base.cancel = data_control_source_cancel;
++
++	wl_resource_set_implementation(source->resource,
++				       &data_control_source_implementation,
++				       source, destroy_data_control_source);
++}
++
++static void
++data_control_manager_get_data_device(struct wl_client *client,
++				     struct wl_resource *resource,
++				     uint32_t id,
++				     struct wl_resource *seat_resource)
++{
++	struct weston_seat *seat = wl_resource_get_user_data(seat_resource);
++	struct weston_data_control_device *device;
++
++	device = zalloc(sizeof *device);
++	if (!device) {
++		wl_resource_post_no_memory(resource);
++		return;
++	}
++
++	device->resource = wl_resource_create(client,
++					      &zwlr_data_control_device_v1_interface,
++					      wl_resource_get_version(resource), id);
++	if (!device->resource) {
++		free(device);
++		wl_resource_post_no_memory(resource);
++		return;
++	}
++
++	wl_resource_set_implementation(device->resource,
++				       &data_control_device_implementation,
++				       device, destroy_data_control_device);
++
++	if (!seat) {
++		zwlr_data_control_device_v1_send_finished(device->resource);
++		return;
++	}
++
++	device->seat = seat;
++	device->selection_listener.notify = data_control_device_selection_notify;
++	wl_signal_add(&seat->selection_signal, &device->selection_listener);
++
++	device->seat_destroy_listener.notify = data_control_device_seat_destroy;
++	wl_signal_add(&seat->destroy_signal, &device->seat_destroy_listener);
++
++	data_control_device_send_selection(device);
++
++	if (wl_resource_get_version(device->resource) >=
++	    ZWLR_DATA_CONTROL_DEVICE_V1_PRIMARY_SELECTION_SINCE_VERSION)
++		zwlr_data_control_device_v1_send_primary_selection(device->resource, NULL);
++}
++
++static void
++data_control_manager_destroy(struct wl_client *client,
++			     struct wl_resource *resource)
++{
++	wl_resource_destroy(resource);
++}
++
++static const struct zwlr_data_control_manager_v1_interface
++data_control_manager_implementation = {
++	.create_data_source = data_control_manager_create_data_source,
++	.get_data_device = data_control_manager_get_data_device,
++	.destroy = data_control_manager_destroy,
++};
++
++static void
++bind_data_control_manager(struct wl_client *client,
++			  void *data, uint32_t version, uint32_t id)
++{
++	struct wl_resource *resource;
++
++	resource = wl_resource_create(client,
++				      &zwlr_data_control_manager_v1_interface,
++				      version, id);
++	if (!resource) {
++		wl_client_post_no_memory(client);
++		return;
++	}
++
++	wl_resource_set_implementation(resource,
++				       &data_control_manager_implementation,
++				       NULL, NULL);
++}
++
++WL_EXPORT int
++weston_data_control_manager_init(struct wl_display *display)
++{
++	if (wl_global_create(display, &zwlr_data_control_manager_v1_interface,
++			     2, NULL, bind_data_control_manager) == NULL)
++		return -1;
++
++	return 0;
++}
+diff --git a/libweston/libweston-internal.h b/libweston/libweston-internal.h
+index 66c38e86..7478e8f8 100644
+--- a/libweston/libweston-internal.h
++++ b/libweston/libweston-internal.h
+@@ -329,4 +329,7 @@ weston_protected_surface_send_event(struct protected_surface *psurface,
+ int
+ wl_data_device_manager_init(struct wl_display *display);
+ 
++int
++weston_data_control_manager_init(struct wl_display *display);
++
+ #endif
+diff --git a/libweston/meson.build b/libweston/meson.build
+index 08d23ecd..2070e44f 100644
+--- a/libweston/meson.build
++++ b/libweston/meson.build
+@@ -15,6 +15,7 @@ srcs_libweston = [
+ 	'compositor.c',
+ 	'content-protection.c',
+ 	'data-device.c',
++	'data-control.c',
+ 	'input.c',
+ 	'linux-dmabuf.c',
+ 	'linux-explicit-synchronization.c',
+@@ -63,6 +64,8 @@ srcs_libweston = [
+ 	xdg_output_unstable_v1_server_protocol_h,
+ 	weston_debug_protocol_c,
+ 	weston_debug_server_protocol_h,
++	wlr_data_control_unstable_v1_protocol_c,
++	wlr_data_control_unstable_v1_server_protocol_h,
+ 	weston_direct_display_protocol_c,
+ 	weston_direct_display_server_protocol_h,
+ ]
+diff --git a/protocol/meson.build b/protocol/meson.build
+index 710a909d..3a6d6345 100644
+--- a/protocol/meson.build
++++ b/protocol/meson.build
+@@ -40,6 +40,7 @@ generated_protocols = [
+ 	[ 'xdg-output', 'v1' ],
+ 	[ 'xdg-shell', 'v6' ],
+ 	[ 'xdg-shell', 'stable' ],
++	[ 'wlr-data-control-unstable-v1', 'internal' ],
+ ]
+ 
+ foreach proto: generated_protocols
+diff --git a/protocol/wlr-data-control-unstable-v1.xml b/protocol/wlr-data-control-unstable-v1.xml
+new file mode 100644
+index 00000000..75e8671b
+--- /dev/null
++++ b/protocol/wlr-data-control-unstable-v1.xml
+@@ -0,0 +1,278 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="wlr_data_control_unstable_v1">
++  <copyright>
++    Copyright © 2018 Simon Ser
++    Copyright © 2019 Ivan Molodetskikh
++
++    Permission to use, copy, modify, distribute, and sell this
++    software and its documentation for any purpose is hereby granted
++    without fee, provided that the above copyright notice appear in
++    all copies and that both that copyright notice and this permission
++    notice appear in supporting documentation, and that the name of
++    the copyright holders not be used in advertising or publicity
++    pertaining to distribution of the software without specific,
++    written prior permission.  The copyright holders make no
++    representations about the suitability of this software for any
++    purpose.  It is provided "as is" without express or implied
++    warranty.
++
++    THE COPYRIGHT HOLDERS DISCLAIM ALL WARRANTIES WITH REGARD TO THIS
++    SOFTWARE, INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
++    FITNESS, IN NO EVENT SHALL THE COPYRIGHT HOLDERS BE LIABLE FOR ANY
++    SPECIAL, INDIRECT OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
++    WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN
++    AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
++    ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
++    THIS SOFTWARE.
++  </copyright>
++
++  <description summary="control data devices">
++    This protocol allows a privileged client to control data devices. In
++    particular, the client will be able to manage the current selection and take
++    the role of a clipboard manager.
++
++    Warning! The protocol described in this file is experimental and
++    backward incompatible changes may be made. Backward compatible changes
++    may be added together with the corresponding interface version bump.
++    Backward incompatible changes are done by bumping the version number in
++    the protocol and interface names and resetting the interface version.
++    Once the protocol is to be declared stable, the 'z' prefix and the
++    version number in the protocol and interface names are removed and the
++    interface version number is reset.
++  </description>
++
++  <interface name="zwlr_data_control_manager_v1" version="2">
++    <description summary="manager to control data devices">
++      This interface is a manager that allows creating per-seat data device
++      controls.
++    </description>
++
++    <request name="create_data_source">
++      <description summary="create a new data source">
++        Create a new data source.
++      </description>
++      <arg name="id" type="new_id" interface="zwlr_data_control_source_v1"
++        summary="data source to create"/>
++    </request>
++
++    <request name="get_data_device">
++      <description summary="get a data device for a seat">
++        Create a data device that can be used to manage a seat's selection.
++      </description>
++      <arg name="id" type="new_id" interface="zwlr_data_control_device_v1"/>
++      <arg name="seat" type="object" interface="wl_seat"/>
++    </request>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the manager">
++        All objects created by the manager will still remain valid, until their
++        appropriate destroy request has been called.
++      </description>
++    </request>
++  </interface>
++
++  <interface name="zwlr_data_control_device_v1" version="2">
++    <description summary="manage a data device for a seat">
++      This interface allows a client to manage a seat's selection.
++
++      When the seat is destroyed, this object becomes inert.
++    </description>
++
++    <request name="set_selection">
++      <description summary="copy data to the selection">
++        This request asks the compositor to set the selection to the data from
++        the source on behalf of the client.
++
++        The given source may not be used in any further set_selection or
++        set_primary_selection requests. Attempting to use a previously used
++        source is a protocol error.
++
++        To unset the selection, set the source to NULL.
++      </description>
++      <arg name="source" type="object" interface="zwlr_data_control_source_v1"
++        allow-null="true"/>
++    </request>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy this data device">
++        Destroys the data device object.
++      </description>
++    </request>
++
++    <event name="data_offer">
++      <description summary="introduce a new wlr_data_control_offer">
++        The data_offer event introduces a new wlr_data_control_offer object,
++        which will subsequently be used in either the
++        wlr_data_control_device.selection event (for the regular clipboard
++        selections) or the wlr_data_control_device.primary_selection event (for
++        the primary clipboard selections). Immediately following the
++        wlr_data_control_device.data_offer event, the new data_offer object
++        will send out wlr_data_control_offer.offer events to describe the MIME
++        types it offers.
++      </description>
++      <arg name="id" type="new_id" interface="zwlr_data_control_offer_v1"/>
++    </event>
++
++    <event name="selection">
++      <description summary="advertise new selection">
++        The selection event is sent out to notify the client of a new
++        wlr_data_control_offer for the selection for this device. The
++        wlr_data_control_device.data_offer and the wlr_data_control_offer.offer
++        events are sent out immediately before this event to introduce the data
++        offer object. The selection event is sent to a client when a new
++        selection is set. The wlr_data_control_offer is valid until a new
++        wlr_data_control_offer or NULL is received. The client must destroy the
++        previous selection wlr_data_control_offer, if any, upon receiving this
++        event.
++
++        The first selection event is sent upon binding the
++        wlr_data_control_device object.
++      </description>
++      <arg name="id" type="object" interface="zwlr_data_control_offer_v1"
++        allow-null="true"/>
++    </event>
++
++    <event name="finished">
++      <description summary="this data control is no longer valid">
++        This data control object is no longer valid and should be destroyed by
++        the client.
++      </description>
++    </event>
++
++    <!-- Version 2 additions -->
++
++    <event name="primary_selection" since="2">
++      <description summary="advertise new primary selection">
++        The primary_selection event is sent out to notify the client of a new
++        wlr_data_control_offer for the primary selection for this device. The
++        wlr_data_control_device.data_offer and the wlr_data_control_offer.offer
++        events are sent out immediately before this event to introduce the data
++        offer object. The primary_selection event is sent to a client when a
++        new primary selection is set. The wlr_data_control_offer is valid until
++        a new wlr_data_control_offer or NULL is received. The client must
++        destroy the previous primary selection wlr_data_control_offer, if any,
++        upon receiving this event.
++
++        If the compositor supports primary selection, the first
++        primary_selection event is sent upon binding the
++        wlr_data_control_device object.
++      </description>
++      <arg name="id" type="object" interface="zwlr_data_control_offer_v1"
++        allow-null="true"/>
++    </event>
++
++    <request name="set_primary_selection" since="2">
++      <description summary="copy data to the primary selection">
++        This request asks the compositor to set the primary selection to the
++        data from the source on behalf of the client.
++
++        The given source may not be used in any further set_selection or
++        set_primary_selection requests. Attempting to use a previously used
++        source is a protocol error.
++
++        To unset the primary selection, set the source to NULL.
++
++        The compositor will ignore this request if it does not support primary
++        selection.
++      </description>
++      <arg name="source" type="object" interface="zwlr_data_control_source_v1"
++        allow-null="true"/>
++    </request>
++
++    <enum name="error" since="2">
++      <entry name="used_source" value="1"
++        summary="source given to set_selection or set_primary_selection was already used before"/>
++    </enum>
++  </interface>
++
++  <interface name="zwlr_data_control_source_v1" version="1">
++    <description summary="offer to transfer data">
++      The wlr_data_control_source object is the source side of a
++      wlr_data_control_offer. It is created by the source client in a data
++      transfer and provides a way to describe the offered data and a way to
++      respond to requests to transfer the data.
++    </description>
++
++    <enum name="error">
++      <entry name="invalid_offer" value="1"
++        summary="offer sent after wlr_data_control_device.set_selection"/>
++    </enum>
++
++    <request name="offer">
++      <description summary="add an offered MIME type">
++        This request adds a MIME type to the set of MIME types advertised to
++        targets. Can be called several times to offer multiple types.
++
++        Calling this after wlr_data_control_device.set_selection is a protocol
++        error.
++      </description>
++      <arg name="mime_type" type="string"
++        summary="MIME type offered by the data source"/>
++    </request>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy this source">
++        Destroys the data source object.
++      </description>
++    </request>
++
++    <event name="send">
++      <description summary="send the data">
++        Request for data from the client. Send the data as the specified MIME
++        type over the passed file descriptor, then close it.
++      </description>
++      <arg name="mime_type" type="string" summary="MIME type for the data"/>
++      <arg name="fd" type="fd" summary="file descriptor for the data"/>
++    </event>
++
++    <event name="cancelled">
++      <description summary="selection was cancelled">
++        This data source is no longer valid. The data source has been replaced
++        by another data source.
++
++        The client should clean up and destroy this data source.
++      </description>
++    </event>
++  </interface>
++
++  <interface name="zwlr_data_control_offer_v1" version="1">
++    <description summary="offer to transfer data">
++      A wlr_data_control_offer represents a piece of data offered for transfer
++      by another client (the source client). The offer describes the different
++      MIME types that the data can be converted to and provides the mechanism
++      for transferring the data directly from the source client.
++    </description>
++
++    <request name="receive">
++      <description summary="request that the data is transferred">
++        To transfer the offered data, the client issues this request and
++        indicates the MIME type it wants to receive. The transfer happens
++        through the passed file descriptor (typically created with the pipe
++        system call). The source client writes the data in the MIME type
++        representation requested and then closes the file descriptor.
++
++        The receiving client reads from the read end of the pipe until EOF and
++        then closes its end, at which point the transfer is complete.
++
++        This request may happen multiple times for different MIME types.
++      </description>
++      <arg name="mime_type" type="string"
++        summary="MIME type desired by receiver"/>
++      <arg name="fd" type="fd" summary="file descriptor for data transfer"/>
++    </request>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy this offer">
++        Destroys the data offer object.
++      </description>
++    </request>
++
++    <event name="offer">
++      <description summary="advertise offered MIME type">
++        Sent immediately after creating the wlr_data_control_offer object.
++        One event per offered MIME type.
++      </description>
++      <arg name="mime_type" type="string" summary="offered MIME type"/>
++    </event>
++  </interface>
++</protocol>

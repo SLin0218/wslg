@@ -11,7 +11,7 @@ index 61906bfc..20d89d0c 100644
  
  dep_openssl = dependency('openssl', version: '>= 1.1.1', required: false)
 diff --git a/libweston/backend-rdp/rdpclip.c b/libweston/backend-rdp/rdpclip.c
-index 0f89eaaa..5eb374d8 100644
+index 0f89eaaa..48dc7ebe 100644
 --- a/libweston/backend-rdp/rdpclip.c
 +++ b/libweston/backend-rdp/rdpclip.c
 @@ -34,6 +34,7 @@
@@ -215,16 +215,176 @@ index 0f89eaaa..5eb374d8 100644
  static bool
  clipboard_process_html(struct rdp_clipboard_data_source *source, bool is_send)
  {
-@@ -435,8 +601,6 @@ error_return:
+@@ -435,8 +601,118 @@ error_return:
  	return false;
  }
  
 -#define DIB_HEADER_MARKER     ((WORD) ('M' << 8) | 'B')
 -#define DIB_WIDTH_BYTES(bits) ((((bits) + 31) & ~31) >> 3)
++
++struct clipboard_png_read_state {
++	const uint8_t *data;
++	size_t size;
++	size_t offset;
++};
++
++static void
++clipboard_png_read_cb(png_structp png_ptr, png_bytep out, png_size_t length)
++{
++	struct clipboard_png_read_state *st = (struct clipboard_png_read_state *)png_get_io_ptr(png_ptr);
++	if (st->offset + length > st->size)
++		png_error(png_ptr, "unexpected EOF");
++	memcpy(out, st->data + st->offset, length);
++	st->offset += length;
++}
++
++static bool
++clipboard_decode_png_to_dib(struct rdp_clipboard_data_source *source)
++{
++	struct clipboard_png_read_state st = {
++		.data = source->data_contents.data,
++		.size = source->data_contents.size,
++		.offset = 0,
++	};
++	png_structp png_ptr = NULL;
++	png_infop info_ptr = NULL;
++	png_uint_32 width, height;
++	int bit_depth, color_type;
++	size_t stride, total_size;
++	struct wl_array dib_out;
++	png_bytep *volatile row_pointers = NULL;
++	BITMAPINFOHEADER *bmih;
++	uint8_t *pixels;
++	png_uint_32 y;
++
++	wl_array_init(&dib_out);
++
++	png_ptr = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
++	if (!png_ptr)
++		goto error_return;
++
++	info_ptr = png_create_info_struct(png_ptr);
++	if (!info_ptr)
++		goto error_return;
++
++	if (setjmp(png_jmpbuf(png_ptr)))
++		goto error_return;
++
++	png_set_read_fn(png_ptr, &st, clipboard_png_read_cb);
++	png_read_info(png_ptr, info_ptr);
++	png_get_IHDR(png_ptr, info_ptr, &width, &height, &bit_depth, &color_type, NULL, NULL, NULL);
++
++	if (width == 0 || height == 0 || width > 16384 || height > 16384)
++		goto error_return;
++
++	if (bit_depth == 16)
++		png_set_strip_16(png_ptr);
++	if (color_type == PNG_COLOR_TYPE_PALETTE)
++		png_set_palette_to_rgb(png_ptr);
++	if (color_type == PNG_COLOR_TYPE_GRAY && bit_depth < 8)
++		png_set_expand_gray_1_2_4_to_8(png_ptr);
++	if (png_get_valid(png_ptr, info_ptr, PNG_INFO_tRNS))
++		png_set_tRNS_to_alpha(png_ptr);
++	if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA)
++		png_set_gray_to_rgb(png_ptr);
++	png_set_bgr(png_ptr);
++	png_set_filler(png_ptr, 0xFF, PNG_FILLER_AFTER);
++	png_read_update_info(png_ptr, info_ptr);
++
++	stride = (size_t)width * 4;
++	total_size = sizeof(BITMAPINFOHEADER) + stride * (size_t)height;
++	if (!wl_array_add(&dib_out, total_size))
++		goto error_return;
++
++	memset(dib_out.data, 0, sizeof(BITMAPINFOHEADER));
++	bmih = (BITMAPINFOHEADER *)dib_out.data;
++	bmih->biSize = sizeof(BITMAPINFOHEADER);
++	bmih->biWidth = (LONG)width;
++	bmih->biHeight = (LONG)height; /* bottom-up DIB for maximum Windows compatibility */
++	bmih->biPlanes = 1;
++	bmih->biBitCount = 32;
++	bmih->biCompression = BI_RGB;
++	bmih->biSizeImage = (DWORD)(stride * (size_t)height);
++
++	pixels = (uint8_t *)dib_out.data + sizeof(BITMAPINFOHEADER);
++	row_pointers = malloc(sizeof(png_bytep) * (size_t)height);
++	if (!row_pointers)
++		goto error_return;
++	for (y = 0; y < height; y++)
++		row_pointers[y] = pixels + (size_t)(height - 1 - y) * stride;
++
++	png_read_image(png_ptr, row_pointers);
++	png_read_end(png_ptr, NULL);
++	png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
++	free(row_pointers);
++
++	wl_array_release(&source->data_contents);
++	source->data_contents = dib_out;
++	source->is_data_processed = true;
++	source->processed_data_start = source->data_contents.data;
++	source->processed_data_size = source->data_contents.size;
++	source->processed_data_is_send = true;
++	return true;
++
++error_return:
++	if (png_ptr)
++		png_destroy_read_struct(&png_ptr, info_ptr ? &info_ptr : NULL, NULL);
++	free(row_pointers);
++	wl_array_release(&dib_out);
++	return false;
++}
  
  static bool
  clipboard_process_bmp(struct rdp_clipboard_data_source *source, bool is_send)
-@@ -1661,6 +1825,28 @@ clipboard_client_format_list(CliprdrServerContext *context, const CLIPRDR_FORMAT
+@@ -454,6 +730,11 @@ clipboard_process_bmp(struct rdp_clipboard_data_source *source, bool is_send)
+ 	wl_array_init(&data_contents);
+ 
+ 	if (is_send) {
++		static const uint8_t png_sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
++		if (source->data_contents.size >= sizeof(png_sig) &&
++		    memcmp(source->data_contents.data, png_sig, sizeof(png_sig)) == 0) {
++			return clipboard_decode_png_to_dib(source);
++		}
+ 		/* Linux to Windows (remove BITMAPFILEHEADER) */
+ 		if (source->data_contents.size <= sizeof(*bmfh))
+ 			goto error_return;
+@@ -1401,6 +1682,15 @@ clipboard_data_source_request(bool freeOnly, void *arg)
+ 			break;
+ 		}
+ 	}
++	if (!found_requested_format && strcmp(requested_mime_type, "image/bmp") == 0) {
++		wl_array_for_each(mime_type, &selection_data_source->mime_types) {
++			if (strcmp("image/png", *mime_type) == 0) {
++				requested_mime_type = "image/png";
++				found_requested_format = true;
++				break;
++			}
++		}
++	}
+ 	if (!found_requested_format) {
+ 		rdp_debug_clipboard(b, "RDP %s (base:%p) requested format not found format:\"%s\"\n",
+ 				    __func__, selection_data_source, requested_mime_type);
+@@ -1532,6 +1822,19 @@ clipboard_set_selection(struct wl_listener *listener, void *data)
+ 		}
+ 	}
+ 
++	{
++		bool has_bmp = false, has_png = false;
++		wl_array_for_each(mime_type, &selection_data_source->mime_types) {
++			if (strcmp(*mime_type, "image/bmp") == 0) has_bmp = true;
++			else if (strcmp(*mime_type, "image/png") == 0) has_png = true;
++		}
++		if (has_png && !has_bmp && num_supported_format < (int)RDP_NUM_CLIPBOARD_FORMATS) {
++			CLIPRDR_FORMAT *f = &format[num_supported_format++];
++			f->formatId = CF_DIB;
++			f->formatName = NULL;
++		}
++	}
++
+ 	if (num_supported_format) {
+ 		/* let client knows formats are available in server clipboard */
+ 		formatList.msgType = CB_FORMAT_LIST;
+@@ -1661,6 +1964,28 @@ clipboard_client_format_list(CliprdrServerContext *context, const CLIPRDR_FORMAT
  		}
  	}
  

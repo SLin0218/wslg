@@ -1,0 +1,160 @@
+diff --git a/libweston-desktop/xdg-shell.c b/libweston-desktop/xdg-shell.c
+index 2a0ad599..2d296502 100644
+--- a/libweston-desktop/xdg-shell.c
++++ b/libweston-desktop/xdg-shell.c
+@@ -44,7 +44,11 @@
+  * implements the older unstable xdg shell v6 protocol.
+  ************************************************************************************/
+ 
++#ifdef XDG_POPUP_REPOSITION_SINCE_VERSION
++#define WD_XDG_SHELL_PROTOCOL_VERSION 3
++#else
+ #define WD_XDG_SHELL_PROTOCOL_VERSION 1
++#endif
+ 
+ static const char *weston_desktop_xdg_toplevel_role = "xdg_toplevel";
+ static const char *weston_desktop_xdg_popup_role = "xdg_popup";
+@@ -60,6 +64,9 @@ struct weston_desktop_xdg_positioner {
+ 	enum xdg_positioner_gravity gravity;
+ 	enum xdg_positioner_constraint_adjustment constraint_adjustment;
+ 	struct weston_position offset;
++	bool reactive;
++	struct weston_size parent_size;
++	uint32_t parent_configure;
+ };
+ 
+ enum weston_desktop_xdg_surface_role {
+@@ -130,6 +137,8 @@ struct weston_desktop_xdg_popup {
+ 	struct weston_desktop_seat *seat;
+ 	struct weston_geometry geometry;
+ 	struct weston_desktop_xdg_positioner positioner;
++	bool has_pending_reposition;
++	uint32_t reposition_token;
+ };
+ 
+ #define weston_desktop_surface_role_biggest_size \
+@@ -309,6 +318,42 @@ weston_desktop_xdg_positioner_protocol_set_offset(struct wl_client *wl_client,
+ 	positioner->offset.y = y;
+ }
+ 
++#ifdef XDG_POSITIONER_SET_REACTIVE_SINCE_VERSION
++static void
++weston_desktop_xdg_positioner_protocol_set_reactive(struct wl_client *wl_client,
++						    struct wl_resource *resource)
++{
++	struct weston_desktop_xdg_positioner *positioner =
++		wl_resource_get_user_data(resource);
++
++	positioner->reactive = true;
++}
++
++static void
++weston_desktop_xdg_positioner_protocol_set_parent_size(struct wl_client *wl_client,
++						       struct wl_resource *resource,
++						       int32_t parent_width,
++						       int32_t parent_height)
++{
++	struct weston_desktop_xdg_positioner *positioner =
++		wl_resource_get_user_data(resource);
++
++	positioner->parent_size.width = parent_width;
++	positioner->parent_size.height = parent_height;
++}
++
++static void
++weston_desktop_xdg_positioner_protocol_set_parent_configure(struct wl_client *wl_client,
++							    struct wl_resource *resource,
++							    uint32_t serial)
++{
++	struct weston_desktop_xdg_positioner *positioner =
++		wl_resource_get_user_data(resource);
++
++	positioner->parent_configure = serial;
++}
++#endif
++
+ static void
+ weston_desktop_xdg_positioner_destroy(struct wl_resource *resource)
+ {
+@@ -326,6 +371,11 @@ static const struct xdg_positioner_interface weston_desktop_xdg_positioner_imple
+ 	.set_gravity               = weston_desktop_xdg_positioner_protocol_set_gravity,
+ 	.set_constraint_adjustment = weston_desktop_xdg_positioner_protocol_set_constraint_adjustment,
+ 	.set_offset                = weston_desktop_xdg_positioner_protocol_set_offset,
++#ifdef XDG_POSITIONER_SET_REACTIVE_SINCE_VERSION
++	.set_reactive              = weston_desktop_xdg_positioner_protocol_set_reactive,
++	.set_parent_size           = weston_desktop_xdg_positioner_protocol_set_parent_size,
++	.set_parent_configure      = weston_desktop_xdg_positioner_protocol_set_parent_configure,
++#endif
+ };
+ 
+ static void
+@@ -863,6 +913,15 @@ weston_desktop_xdg_popup_protocol_grab(struct wl_client *wl_client,
+ static void
+ weston_desktop_xdg_popup_send_configure(struct weston_desktop_xdg_popup *popup)
+ {
++#ifdef XDG_POPUP_REPOSITIONED_SINCE_VERSION
++	if (popup->has_pending_reposition) {
++		if (wl_resource_get_version(popup->resource) >=
++		    XDG_POPUP_REPOSITIONED_SINCE_VERSION)
++			xdg_popup_send_repositioned(popup->resource,
++						    popup->reposition_token);
++		popup->has_pending_reposition = false;
++	}
++#endif
+ 	xdg_popup_send_configure(popup->resource,
+ 				 popup->geometry.x,
+ 				 popup->geometry.y,
+@@ -952,9 +1011,53 @@ weston_desktop_xdg_popup_resource_destroy(struct wl_resource *resource)
+ 		weston_desktop_surface_resource_destroy(resource);
+ }
+ 
++#ifdef XDG_POPUP_REPOSITION_SINCE_VERSION
++static void
++weston_desktop_xdg_popup_protocol_reposition(struct wl_client *wl_client,
++					     struct wl_resource *resource,
++					     struct wl_resource *positioner_resource,
++					     uint32_t token)
++{
++	struct weston_desktop_surface *dsurface =
++		wl_resource_get_user_data(resource);
++	struct weston_desktop_xdg_popup *popup =
++		weston_desktop_surface_get_implementation_data(dsurface);
++	struct weston_desktop_xdg_positioner *positioner =
++		wl_resource_get_user_data(positioner_resource);
++	struct weston_desktop_surface *parent;
++
++	if (positioner->size.width == 0 || positioner->anchor_rect.width == 0) {
++		struct weston_desktop_client *client =
++			weston_desktop_surface_get_client(dsurface);
++		struct wl_resource *client_resource =
++			weston_desktop_client_get_resource(client);
++		wl_resource_post_error(client_resource,
++				       XDG_WM_BASE_ERROR_INVALID_POSITIONER,
++				       "xdg_positioner object is not complete");
++		return;
++	}
++
++	popup->positioner = *positioner;
++	parent = weston_desktop_surface_get_parent(dsurface);
++	if (parent) {
++		popup->geometry = weston_desktop_xdg_positioner_get_geometry(
++			&popup->positioner, dsurface, parent);
++		weston_desktop_surface_set_relative_to(dsurface, parent,
++						       popup->geometry.x,
++						       popup->geometry.y, true);
++	}
++	popup->has_pending_reposition = true;
++	popup->reposition_token = token;
++	weston_desktop_xdg_surface_schedule_configure(&popup->base);
++}
++#endif
++
+ static const struct xdg_popup_interface weston_desktop_xdg_popup_implementation = {
+ 	.destroy             = weston_desktop_destroy_request,
+ 	.grab                = weston_desktop_xdg_popup_protocol_grab,
++#ifdef XDG_POPUP_REPOSITION_SINCE_VERSION
++	.reposition          = weston_desktop_xdg_popup_protocol_reposition,
++#endif
+ };
+ 
+ static void
