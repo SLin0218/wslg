@@ -11,7 +11,7 @@ index 61906bfc..20d89d0c 100644
  
  dep_openssl = dependency('openssl', version: '>= 1.1.1', required: false)
 diff --git a/libweston/backend-rdp/rdpclip.c b/libweston/backend-rdp/rdpclip.c
-index 0f89eaaa..29484a38 100644
+index 0f89eaaa..5eb374d8 100644
 --- a/libweston/backend-rdp/rdpclip.c
 +++ b/libweston/backend-rdp/rdpclip.c
 @@ -34,6 +34,7 @@
@@ -48,10 +48,13 @@ index 0f89eaaa..29484a38 100644
  	{ CF_PRIVATE_RTF,  "Rich Text Format", "text/rtf",                 clipboard_process_text_raw  },
  	{ CF_PRIVATE_HTML, "HTML Format",      "text/html",                clipboard_process_html      },
  };
-@@ -321,6 +327,163 @@ clipboard_process_text_raw(struct rdp_clipboard_data_source *source, bool is_sen
+@@ -321,6 +327,166 @@ clipboard_process_text_raw(struct rdp_clipboard_data_source *source, bool is_sen
  /* TODO: This doesn't work for converting HTML from Firefox in Wayland mode to Windows in certain cases,
     because Firefox sends "<meta http-equiv="content-type" content="text/html; charset=utf-8">...", thus
     this needs to property strip meta header and convert to the Windows clipboard style HTML. */
++#define DIB_HEADER_MARKER     ((WORD) ('M' << 8) | 'B')
++#define DIB_WIDTH_BYTES(bits) ((((bits) + 31) & ~31) >> 3)
++
 +static void
 +clipboard_png_write_cb(png_structp png_ptr, png_bytep data, png_size_t length)
 +{
@@ -212,7 +215,16 @@ index 0f89eaaa..29484a38 100644
  static bool
  clipboard_process_html(struct rdp_clipboard_data_source *source, bool is_send)
  {
-@@ -1661,6 +1824,28 @@ clipboard_client_format_list(CliprdrServerContext *context, const CLIPRDR_FORMAT
+@@ -435,8 +601,6 @@ error_return:
+ 	return false;
+ }
+ 
+-#define DIB_HEADER_MARKER     ((WORD) ('M' << 8) | 'B')
+-#define DIB_WIDTH_BYTES(bits) ((((bits) + 31) & ~31) >> 3)
+ 
+ static bool
+ clipboard_process_bmp(struct rdp_clipboard_data_source *source, bool is_send)
+@@ -1661,6 +1825,28 @@ clipboard_client_format_list(CliprdrServerContext *context, const CLIPRDR_FORMAT
  		}
  	}
  
