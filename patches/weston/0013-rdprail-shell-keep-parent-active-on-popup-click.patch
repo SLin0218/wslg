@@ -1,0 +1,41 @@
+diff --git a/rdprail-shell/shell.c b/rdprail-shell/shell.c
+index 638dedad..cfbf3ef9 100644
+--- a/rdprail-shell/shell.c
++++ b/rdprail-shell/shell.c
+@@ -4064,6 +4064,36 @@ shell_backend_request_window_activate(void *shell_context, struct weston_seat *s
+ 	if (!shsurf)
+ 		return;
+ 
++	/* Clicking an xdg_popup RAIL window causes Windows to send RAIL_ORDER_ACTIVATE
++	 * for the popup itself. Activating the popup directly steals keyboard focus
++	 * from its parent toplevel and sends activated=false to the toplevel, which
++	 * causes Chromium/Brave/Electron toolbar popups to dismiss immediately on
++	 * click. Keep the root toplevel activated instead. */
++	if (shsurf->desktop_surface) {
++		struct weston_desktop_surface *parent =
++			weston_desktop_surface_get_parent(shsurf->desktop_surface);
++
++		while (parent) {
++			struct weston_desktop_surface *grand =
++				weston_desktop_surface_get_parent(parent);
++			if (!grand)
++				break;
++			parent = grand;
++		}
++		if (parent) {
++			struct weston_surface *parent_surface =
++				weston_desktop_surface_get_surface(parent);
++			struct weston_view *parent_view = NULL;
++
++			if (parent_surface) {
++				wl_list_for_each(parent_view, &parent_surface->views, surface_link)
++					break;
++			}
++			if (parent_view)
++				view = parent_view;
++		}
++	}
++
+ 	activate_binding(seat, shell, view, 
+ 			 WESTON_ACTIVATE_FLAG_CLICKED |
+ 			 WESTON_ACTIVATE_FLAG_CONFIGURE);
