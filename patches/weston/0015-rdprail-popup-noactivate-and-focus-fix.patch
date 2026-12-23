@@ -1,0 +1,225 @@
+diff --git a/include/libweston/backend-rdp.h b/include/libweston/backend-rdp.h
+index 6979c965..b118c983 100644
+--- a/include/libweston/backend-rdp.h
++++ b/include/libweston/backend-rdp.h
+@@ -252,6 +252,8 @@ struct weston_surface_rail_state {
+ 	struct weston_surface *parent_surface;
+ 	uint32_t parent_window_id;
+ 	bool isCursor;
++	bool isPopup;
++	bool isNoActivateStyleApplied;
+ 	bool isWindowCreated;
+ 	bool isWindowSnapped;
+ 	uint32_t showState_requested;
+diff --git a/libweston/backend-rdp/rdprail.c b/libweston/backend-rdp/rdprail.c
+index 91e7edba..6b2aab97 100644
+--- a/libweston/backend-rdp/rdprail.c
++++ b/libweston/backend-rdp/rdprail.c
+@@ -48,8 +48,17 @@
+ #include "libweston-internal.h"
+ #include "shared/xalloc.h"
+ 
++#ifndef WS_EX_TOOLWINDOW
++#define WS_EX_TOOLWINDOW 0x00000080L
++#endif
++#ifndef WS_EX_NOACTIVATE
++#define WS_EX_NOACTIVATE 0x08000000L
++#endif
++
+ #define RAIL_WINDOW_FULLSCREEN_STYLE (WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_GROUP | WS_TABSTOP)
+ #define RAIL_WINDOW_NORMAL_STYLE (RAIL_WINDOW_FULLSCREEN_STYLE | WS_THICKFRAME | WS_CAPTION)
++#define RAIL_WINDOW_POPUP_STYLE (WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS)
++#define RAIL_WINDOW_POPUP_EXTENDED_STYLE (WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+ 
+ #define max(a, b) (((a) > (b)) ? (a) : (b))
+ #define min(a, b) (((a) > (b)) ? (b) : (a))
+@@ -1514,6 +1523,22 @@ rdp_showstate_to_string(uint32_t showstate)
+ 	}
+ }
+ 
++static bool
++rdp_rail_surface_is_noactivate(struct weston_surface *surface,
++			       const struct weston_surface_rail_state *rail_state)
++{
++	if (rail_state && rail_state->isPopup)
++		return true;
++
++	if (surface && surface->role_name) {
++		if (strcmp(surface->role_name, "xdg_popup") == 0 ||
++		    strcmp(surface->role_name, "wl_subsurface") == 0)
++			return true;
++	}
++
++	return false;
++}
++
+ static uint32_t
+ rdp_rail_window_owner_id(struct weston_surface_rail_state *rail_state)
+ {
+@@ -1553,6 +1578,15 @@ rdp_rail_update_window_state(struct weston_surface *surface)
+ 		rail_state->showState, rail_state->showState_requested,
+ 		&window_order_info, &window_state_order);
+ 
++	if (!rail_state->isNoActivateStyleApplied &&
++	    rdp_rail_surface_is_noactivate(surface, rail_state)) {
++		window_order_info.fieldFlags |= WINDOW_ORDER_FIELD_STYLE;
++		window_state_order.style = RAIL_WINDOW_POPUP_STYLE;
++		window_state_order.extendedStyle = RAIL_WINDOW_POPUP_EXTENDED_STYLE;
++		rail_state->isNoActivateStyleApplied = true;
++		state_fields |= WINDOW_ORDER_FIELD_STYLE;
++	}
++
+ 	if (state_fields & WINDOW_ORDER_FIELD_OWNER)
+ 		rail_state->parent_window_id = owner_window_id;
+ 	if (state_fields & WINDOW_ORDER_FIELD_SHOW)
+@@ -1801,8 +1835,14 @@ rdp_rail_create_window(struct wl_listener *listener, void *data)
+ 	window_order_info.windowId = window_id;
+ 
+ 	window_order_info.fieldFlags |= WINDOW_ORDER_FIELD_STYLE;
+-	window_state_order.style = RAIL_WINDOW_NORMAL_STYLE;
+-	window_state_order.extendedStyle = WS_EX_LAYERED;
++	if (rdp_rail_surface_is_noactivate(surface, rail_state)) {
++		window_state_order.style = RAIL_WINDOW_POPUP_STYLE;
++		window_state_order.extendedStyle = RAIL_WINDOW_POPUP_EXTENDED_STYLE;
++		rail_state->isNoActivateStyleApplied = true;
++	} else {
++		window_state_order.style = RAIL_WINDOW_NORMAL_STYLE;
++		window_state_order.extendedStyle = WS_EX_LAYERED;
++	}
+ 
+ 	window_order_info.fieldFlags |= WINDOW_ORDER_FIELD_OWNER;
+ 	window_state_order.ownerWindowId = rdp_rail_window_owner_id(rail_state);
+@@ -2376,6 +2416,8 @@ rdp_rail_update_window(struct weston_surface *surface,
+ 	    rail_state->parent_window_id != owner_window_id ||
+ 	    rail_state->showState != rail_state->showState_requested ||
+ 	    rail_state->get_label != surface->get_label ||
++	    (!rail_state->isNoActivateStyleApplied &&
++	     rdp_rail_surface_is_noactivate(surface, rail_state)) ||
+ 	    rail_state->forceUpdateWindowState) {
+   		window_order_info.windowId = window_id;
+ 		window_order_info.fieldFlags =
+@@ -2402,7 +2444,8 @@ rdp_rail_update_window(struct weston_surface *surface,
+ 					  rdp_showstate_to_string(rail_state->showState),
+ 					  rdp_showstate_to_string(rail_state->showState_requested));
+ 			/* if exiting fullscreen, restore window style to normal style */
+-			if (rail_state->showState == RDP_WINDOW_SHOW_FULLSCREEN) {
++			if (rail_state->showState == RDP_WINDOW_SHOW_FULLSCREEN &&
++			    !rail_state->isNoActivateStyleApplied) {
+ 				window_order_info.fieldFlags |= WINDOW_ORDER_FIELD_STYLE;
+ 				window_state_order.style = RAIL_WINDOW_NORMAL_STYLE;
+ 				window_state_order.extendedStyle = WS_EX_LAYERED;
+@@ -2427,11 +2470,20 @@ rdp_rail_update_window(struct weston_surface *surface,
+ 			rdp_rail_notify_window_zorder_change(compositor);
+ 		}
+ 
++		if (!rail_state->isNoActivateStyleApplied &&
++		    rdp_rail_surface_is_noactivate(surface, rail_state)) {
++			window_order_info.fieldFlags |= WINDOW_ORDER_FIELD_STYLE;
++			window_state_order.style = RAIL_WINDOW_POPUP_STYLE;
++			window_state_order.extendedStyle = RAIL_WINDOW_POPUP_EXTENDED_STYLE;
++			rail_state->isNoActivateStyleApplied = true;
++		}
++
+ 		if (rail_state->forceUpdateWindowState ||
+ 		    rail_state->get_label != surface->get_label) {
+ 			window_order_info.fieldFlags |=
+ 				WINDOW_ORDER_FIELD_TASKBAR_BUTTON;
+ 			if (rail_state->parent_surface ||
++			    rail_state->isPopup ||
+ 			    (surface->get_label == NULL))
+ 				window_state_order.TaskbarButton = 1;
+ 			else
+@@ -2556,7 +2608,8 @@ rdp_rail_update_window(struct weston_surface *surface,
+ 			window_state_order.visibilityRects = &window_vis;
+ 			window_state_order.clientAreaWidth = newClientPos.width;
+ 			window_state_order.clientAreaHeight = newClientPos.height;
+-			if (rail_state->showState != RDP_WINDOW_SHOW_FULLSCREEN) {
++			if (rail_state->showState != RDP_WINDOW_SHOW_FULLSCREEN &&
++			    !rail_state->isNoActivateStyleApplied) {
+ 				/* when window is not in fullscreen, there should be 'some' area for title bar,
+ 				   thus substracting 32 pixels out from window size for client area, this value
+ 				   does not need to be accurate at all, all here need to tell RDP client is that
+@@ -3853,8 +3906,14 @@ rdp_rail_notify_popup_state(struct weston_surface *surface, bool mapped)
+ 	}
+ 
+ 	if (mapped) {
+-		if (!state || !state->window_id)
++		state = rdp_rail_get_window_state(surface);
++		state->isPopup = true;
++		if (!state->window_id) {
+ 			rdp_rail_create_window(NULL, surface);
++		} else if (!state->isNoActivateStyleApplied) {
++			state->forceUpdateWindowState = true;
++			rdp_rail_update_window_state(surface);
++		}
+ 		weston_surface_damage(surface);
+ 	} else if (state) {
+ 		rdp_rail_destroy_window(NULL, surface);
+diff --git a/rdprail-shell/shell.c b/rdprail-shell/shell.c
+index a6db5011..5239dd45 100644
+--- a/rdprail-shell/shell.c
++++ b/rdprail-shell/shell.c
+@@ -4105,24 +4105,16 @@ shell_backend_request_window_activate(void *shell_context, struct weston_seat *s
+ 		return;
+ 	}
+ 
+-	view = NULL;
+-	wl_list_for_each(view, &surface->views, surface_link)
+-		break;
+-	if (!view)
+-		return;
+-
+-	shsurf = get_shell_surface(surface);
+-	if (!shsurf)
+-		return;
+-
+-	/* Clicking an xdg_popup RAIL window causes Windows to send RAIL_ORDER_ACTIVATE
+-	 * for the popup itself. Activating the popup directly steals keyboard focus
+-	 * from its parent toplevel and sends activated=false to the toplevel, which
+-	 * causes Chromium/Brave/Electron toolbar popups to dismiss immediately on
+-	 * click. Keep the root toplevel activated instead. */
+-	if (shsurf->desktop_surface) {
++	/* Resolve wl_subsurface and xdg_popup surfaces to their root toplevel
++	 * BEFORE calling get_shell_surface(): xdg_popup and wl_subsurface
++	 * surfaces do not have their own shell_surface, so get_shell_surface()
++	 * would otherwise return NULL and drop the activation. */
++	surface = weston_surface_get_main_surface(surface);
++	if (weston_surface_is_desktop_surface(surface)) {
++		struct weston_desktop_surface *dsurf =
++			weston_surface_get_desktop_surface(surface);
+ 		struct weston_desktop_surface *parent =
+-			weston_desktop_surface_get_parent(shsurf->desktop_surface);
++			dsurf ? weston_desktop_surface_get_parent(dsurf) : NULL;
+ 
+ 		while (parent) {
+ 			struct weston_desktop_surface *grand =
+@@ -4134,17 +4126,21 @@ shell_backend_request_window_activate(void *shell_context, struct weston_seat *s
+ 		if (parent) {
+ 			struct weston_surface *parent_surface =
+ 				weston_desktop_surface_get_surface(parent);
+-			struct weston_view *parent_view = NULL;
+-
+-			if (parent_surface) {
+-				wl_list_for_each(parent_view, &parent_surface->views, surface_link)
+-					break;
+-			}
+-			if (parent_view)
+-				view = parent_view;
++			if (parent_surface)
++				surface = weston_surface_get_main_surface(parent_surface);
+ 		}
+ 	}
+ 
++	view = NULL;
++	wl_list_for_each(view, &surface->views, surface_link)
++		break;
++	if (!view)
++		return;
++
++	shsurf = get_shell_surface(surface);
++	if (!shsurf)
++		return;
++
+ 	activate_binding(seat, shell, view, 
+ 			 WESTON_ACTIVATE_FLAG_CLICKED |
+ 			 WESTON_ACTIVATE_FLAG_CONFIGURE);

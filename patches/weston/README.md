@@ -7,7 +7,7 @@ wslg 侧那样直接合进本仓库源码。这里用的是等价做法：**固�
 | 文件 | 作用 |
 |---|---|
 | `series.conf` | 基线提交 `WESTON_BASE`、套用后的期望 tree hash `EXPECTED_TREE` |
-| `0001`–`0014-*.patch` | 补丁序列，按文件名顺序套用 |
+| `0001`–`0015-*.patch` | 补丁序列，按文件名顺序套用 |
 | `apply.sh` | **构建用**。克隆/检出基线并套用补丁，幂等，结果用 tree hash 校验 |
 | `regenerate.sh` | **维护用**。从上游 PR 重新生成补丁序列（需要网络） |
 
@@ -27,8 +27,9 @@ wslg 侧那样直接合进本仓库源码。这里用的是等价做法：**固�
 | 0010 | 本仓库 | `rdpclip` 与 XWayland 双向 `image/png` 图片剪贴板支持（含 DIB/PNG 转换） |
 | 0011 | 本仓库 | `xdg-shell` v3 支持：`xdg_popup.reposition` 及 `xdg_positioner` 响应式重定位 |
 | 0012 | 本仓库 | 实现 `zwlr_data_control_manager_v1` 协议，支持 `wl-copy` / `wl-paste` 等命令行剪贴板工具 |
-| 0013 | 本仓库 | `rdprail-shell`：点击 `xdg_popup` RAIL 窗口时保持根 toplevel 激活，修复 Chromium/Brave/Electron 弹窗点击即消失 |
+| 0013 | 本仓库 | `rdprail-shell`：初次尝试点击弹窗时保持根 toplevel 激活（对无 `shell_surface` 的 `xdg_popup` 未生效，已由 `0015` 彻底修复） |
 | 0014 | 本仓库 | 实现 `wp_fractional_scale_v1` 协议并采用按客户端隔离的 per-view 小数 HiDPI 缩放：支持协议的现代 Wayland 客户端按每块屏幕实际缩放清晰点对点渲染并支持跨屏切换，GTK3 与 XWayland 保持 1:1 物理像素零缩放 |
+| 0015 | 本仓库 | `rdprail` + `rdprail-shell`：为 `xdg_popup` 与 `wl_subsurface` RAIL 窗口应用 `WS_POPUP` + `WS_EX_NOACTIVATE \| WS_EX_TOOLWINDOW` 防止点击弹窗反激活父窗口，并在 `get_shell_surface()` 前先将 subsurface/popup 回溯至根 toplevel，彻底修复 Brave/Chromium/Electron 扩展弹窗与下拉内容点击即失焦关闭的问题 |
 
 0002–0004 还各自带了让它们能一起编译的集成修复（`tests/meson.build` 条目并置、
 `extract_objects` 补文件、#169/#172 的冲突解决），具体见各补丁的描述。
