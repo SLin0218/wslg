@@ -1,0 +1,1013 @@
+diff --git a/compositor/rdpdisp.c b/compositor/rdpdisp.c
+index 9794c600..c7233b53 100644
+--- a/compositor/rdpdisp.c
++++ b/compositor/rdpdisp.c
+@@ -92,10 +92,40 @@ disp_get_client_scale_from_monitor(struct weston_compositor *ec, const rdpMonito
+ 	}
+ }
+ 
++static inline int32_t
++disp_roundf(float v)
++{
++	return v >= 0.0f ? (int32_t)(v + 0.5f) : (int32_t)(v - 0.5f);
++}
++
+ static int
+ disp_get_output_scale_from_monitor(struct weston_compositor *ec, const rdpMonitor *config)
+ {
+-	return (int) disp_get_client_scale_from_monitor(ec, config);
++	struct wet_rdp_params *rdp_params = wet_get_rdp_params(ec);
++	float client_scale = disp_get_client_scale_from_monitor(ec, config);
++	int scale = (int)client_scale;
++
++	if (rdp_params->enable_fractional_hi_dpi_support &&
++	    client_scale > (float)scale)
++		scale++;
++
++	return scale > 0 ? scale : 1;
++}
++
++static uint32_t
++disp_get_fractional_scale_120_from_monitor(struct weston_compositor *ec, const rdpMonitor *config)
++{
++	struct wet_rdp_params *rdp_params = wet_get_rdp_params(ec);
++	float client_scale;
++	int32_t scale_120;
++
++	if (!rdp_params->enable_hi_dpi_support ||
++	    !rdp_params->enable_fractional_hi_dpi_support)
++		return 0;
++
++	client_scale = disp_get_client_scale_from_monitor(ec, config);
++	scale_120 = disp_roundf(client_scale * 120.0f);
++	return scale_120 >= 120 ? (uint32_t)scale_120 : 120;
+ }
+ 
+ static rdpMonitor *
+@@ -258,18 +288,18 @@ disp_monitor_validate_and_compute_layout(struct weston_compositor *ec)
+ 
+ 		wl_list_for_each(iter, &ec->head_list, compositor_link) {
+ 			rdpMonitor *head = api->head_get_rdpmonitor(iter);
+-			int scale = disp_get_output_scale_from_monitor(ec, head);
++			float client_scale = disp_get_client_scale_from_monitor(ec, head);
+ 
+-			rectWeston[i].width = head->width / scale;
+-			rectWeston[i].height = head->height / scale;
++			rectWeston[i].width = disp_roundf((float)head->width / client_scale);
++			rectWeston[i].height = disp_roundf((float)head->height / client_scale);
+ 			if (isConnected_H) {
+ 				assert(isConnected_V == false);
+ 				rectWeston[i].x = offsetFromOriginWeston;
+-				rectWeston[i].y = abs((upperLeftY - head->y) / scale);
++				rectWeston[i].y = abs(disp_roundf((float)(upperLeftY - head->y) / client_scale));
+ 				offsetFromOriginWeston += rectWeston[i].width;
+ 			} else {
+ 				assert(isConnected_V == true);
+-				rectWeston[i].x = abs((upperLeftX - head->x) / scale);
++				rectWeston[i].x = abs(disp_roundf((float)(upperLeftX - head->x) / client_scale));
+ 				rectWeston[i].y = offsetFromOriginWeston;
+ 				offsetFromOriginWeston += rectWeston[i].height;
+ 			}
+@@ -350,6 +380,7 @@ disp_monitor_validate_and_compute_layout(struct weston_compositor *ec)
+ 		struct weston_output *output = iter->output;
+ 		float client_scale = disp_get_client_scale_from_monitor(ec, current);
+ 		int scale = disp_get_output_scale_from_monitor(ec, current);
++		uint32_t scale_120 = disp_get_fractional_scale_120_from_monitor(ec, current);
+ 		struct wet_rdp_params *rdp_params = wet_get_rdp_params(ec);
+ 		int force_width = rdp_params->default_width;
+ 		int force_height = rdp_params->default_height;
+@@ -383,11 +414,12 @@ disp_monitor_validate_and_compute_layout(struct weston_compositor *ec)
+ 			new_mode.height = force_height;
+ 			api->output_set_mode(iter->output, &new_mode);
+ 		}
+-		weston_log("Head mode change:%s NEW width:%d, height:%d, scale:%d, clientScale:%f\n",
++		weston_log("Head mode change:%s NEW width:%d, height:%d, scale:%d, clientScale:%f, fractionalScale120:%u\n",
+ 			  output->name, current->width,
+ 			  current->height,
+ 			  scale,
+-			  client_scale);
++			  client_scale,
++			  scale_120);
+ 		if (output->scale != scale) {
+ 			bool was_enabled = false;
+ 
+@@ -397,8 +429,11 @@ disp_monitor_validate_and_compute_layout(struct weston_compositor *ec)
+ 			}
+ 			output->scale = 0; /* reset scale first, otherwise assert */
+ 			weston_output_set_scale(output, scale);
++			weston_output_set_fractional_scale(output, scale_120);
+ 			if (was_enabled)
+ 				weston_output_enable(output);
++		} else if (output->fractional_scale_120 != scale_120) {
++			weston_output_set_fractional_scale(output, scale_120);
+ 		}
+ 
+ 		/* Notify clients for updated resolution/scale. */
+diff --git a/include/libweston/backend-rdp.h b/include/libweston/backend-rdp.h
+index 932dbd76..6979c965 100644
+--- a/include/libweston/backend-rdp.h
++++ b/include/libweston/backend-rdp.h
+@@ -248,6 +248,7 @@ struct weston_surface_rail_state {
+ 	pixman_region32_t damage;
+ 	struct weston_output *output;
+ 	int32_t output_scale;
++	uint32_t output_fractional_scale_120;
+ 	struct weston_surface *parent_surface;
+ 	uint32_t parent_window_id;
+ 	bool isCursor;
+diff --git a/include/libweston/libweston.h b/include/libweston/libweston.h
+index 9b2d80ab..9d2c604c 100644
+--- a/include/libweston/libweston.h
++++ b/include/libweston/libweston.h
+@@ -293,6 +293,7 @@ struct weston_output {
+ 	int32_t native_scale;
+ 	int32_t current_scale;
+ 	int32_t original_scale;
++	uint32_t fractional_scale_120; /**< preferred scale in 1/120ths, 0 = use integer current_scale */
+ 
+ 	struct weston_mode *native_mode;
+ 	struct weston_mode *current_mode;
+@@ -1061,6 +1062,7 @@ struct weston_compositor {
+ 	struct wl_list touch_binding_list;
+ 	struct wl_list axis_binding_list;
+ 	struct wl_list debug_binding_list;
++	struct wl_list fractional_scale_list; /* struct weston_surface::fractional_scale_link */
+ 
+ 	uint32_t state;
+ 	struct wl_event_source *idle_source;
+@@ -1441,6 +1443,11 @@ struct weston_surface {
+ 	/* wp_viewport resource for this surface */
+ 	struct wl_resource *viewport_resource;
+ 
++	/* wp_fractional_scale_v1 resource for this surface */
++	struct wl_resource *fractional_scale_resource;
++	struct wl_list fractional_scale_link;
++	uint32_t preferred_fractional_scale_120;
++
+ 	/* All the pending state, that wl_surface.commit will apply. */
+ 	struct weston_surface_state pending;
+ 
+@@ -2028,6 +2035,10 @@ void
+ weston_output_set_scale(struct weston_output *output,
+ 			int32_t scale);
+ 
++void
++weston_output_set_fractional_scale(struct weston_output *output,
++				   uint32_t scale_120);
++
+ void
+ weston_output_set_transform(struct weston_output *output,
+ 			    uint32_t transform);
+diff --git a/libweston/backend-rdp/rdp.h b/libweston/backend-rdp/rdp.h
+index 6ea7eb87..f8dc83b6 100644
+--- a/libweston/backend-rdp/rdp.h
++++ b/libweston/backend-rdp/rdp.h
+@@ -407,6 +407,9 @@ disp_get_client_scale_from_monitor(struct rdp_backend *b, const rdpMonitor *conf
+ int
+ disp_get_output_scale_from_monitor(struct rdp_backend *b, const rdpMonitor *config);
+ 
++uint32_t
++disp_get_fractional_scale_120_from_monitor(struct rdp_backend *b, const rdpMonitor *config);
++
+ // rdpclip.c
+ int rdp_clipboard_init(freerdp_peer* client);
+ void rdp_clipboard_destroy(RdpPeerContext *peerCtx);
+@@ -429,6 +432,26 @@ to_rdp_backend(struct weston_compositor *base)
+ 	return container_of(base->backend, struct rdp_backend, base);
+ }
+ 
++static inline int32_t
++rdp_roundf(float v)
++{
++	return v >= 0.0f ? (int32_t)(v + 0.5f) : (int32_t)(v - 0.5f);
++}
++
++static inline int32_t
++rdp_floorf(float v)
++{
++	int32_t i = (int32_t)v;
++	return (v < (float)i) ? (i - 1) : i;
++}
++
++static inline int32_t
++rdp_ceilf(float v)
++{
++	int32_t i = (int32_t)v;
++	return (v > (float)i) ? (i + 1) : i;
++}
++
+ static inline void
+ rdp_matrix_transform_position(struct weston_matrix *matrix, int *x, int *y)
+ {
+@@ -439,8 +462,38 @@ rdp_matrix_transform_position(struct weston_matrix *matrix, int *x, int *y)
+ 		v.f[2] = 0.0f;
+ 		v.f[3] = 1.0f;
+ 		weston_matrix_transform(matrix, &v);
+-		*x = v.f[0] / v.f[3];
+-		*y = v.f[1] / v.f[3];
++		*x = rdp_roundf(v.f[0] / v.f[3]);
++		*y = rdp_roundf(v.f[1] / v.f[3]);
++	}
++}
++
++static inline void
++rdp_matrix_transform_position_floor(struct weston_matrix *matrix, int *x, int *y)
++{
++	struct weston_vector v;
++	if (matrix->type != 0) {
++		v.f[0] = *x;
++		v.f[1] = *y;
++		v.f[2] = 0.0f;
++		v.f[3] = 1.0f;
++		weston_matrix_transform(matrix, &v);
++		*x = rdp_floorf(v.f[0] / v.f[3]);
++		*y = rdp_floorf(v.f[1] / v.f[3]);
++	}
++}
++
++static inline void
++rdp_matrix_transform_position_ceil(struct weston_matrix *matrix, int *x, int *y)
++{
++	struct weston_vector v;
++	if (matrix->type != 0) {
++		v.f[0] = *x;
++		v.f[1] = *y;
++		v.f[2] = 0.0f;
++		v.f[3] = 1.0f;
++		weston_matrix_transform(matrix, &v);
++		*x = rdp_ceilf(v.f[0] / v.f[3]);
++		*y = rdp_ceilf(v.f[1] / v.f[3]);
+ 	}
+ }
+ 
+diff --git a/libweston/backend-rdp/rdpdisp.c b/libweston/backend-rdp/rdpdisp.c
+index 693e2f0e..50047030 100644
+--- a/libweston/backend-rdp/rdpdisp.c
++++ b/libweston/backend-rdp/rdpdisp.c
+@@ -64,7 +64,29 @@ disp_get_client_scale_from_monitor(struct rdp_backend *b, const rdpMonitor *conf
+ int
+ disp_get_output_scale_from_monitor(struct rdp_backend *b, const rdpMonitor *config)
+ {
+-	return (int) disp_get_client_scale_from_monitor(b, config);
++	float client_scale = disp_get_client_scale_from_monitor(b, config);
++	int scale = (int)client_scale;
++
++	if (b->enable_fractional_hi_dpi_support &&
++	    client_scale > (float)scale)
++		scale++;
++
++	return scale > 0 ? scale : 1;
++}
++
++uint32_t
++disp_get_fractional_scale_120_from_monitor(struct rdp_backend *b, const rdpMonitor *config)
++{
++	float client_scale;
++	int32_t scale_120;
++
++	if (!b->enable_hi_dpi_support ||
++	    !b->enable_fractional_hi_dpi_support)
++		return 0;
++
++	client_scale = disp_get_client_scale_from_monitor(b, config);
++	scale_120 = rdp_roundf(client_scale * 120.0f);
++	return scale_120 >= 120 ? (uint32_t)scale_120 : 120;
+ }
+ 
+ static bool
+@@ -81,10 +103,13 @@ match_dimensions(struct rdp_backend *rdp, rdpMonitor *a, rdpMonitor *b)
+ {
+ 	int scale_a = disp_get_output_scale_from_monitor(rdp, a);
+ 	int scale_b = disp_get_output_scale_from_monitor(rdp, b);
++	uint32_t scale_120_a = disp_get_fractional_scale_120_from_monitor(rdp, a);
++	uint32_t scale_120_b = disp_get_fractional_scale_120_from_monitor(rdp, b);
+ 
+ 	if (a->width != b->width ||
+ 	    a->height != b->height ||
+-	    scale_a != scale_b)
++	    scale_a != scale_b ||
++	    scale_120_a != scale_120_b)
+ 		return false;
+ 
+ 	return true;
+@@ -121,15 +146,19 @@ update_head(struct rdp_backend *rdp, struct rdp_head *head, rdpMonitor *config)
+ {
+ 	struct weston_mode mode = {};
+ 	int scale;
++	uint32_t scale_120;
+ 	bool changed = false;
+ 
+ 	head->matched = true;
+ 	scale = disp_get_output_scale_from_monitor(rdp, config);
++	scale_120 = disp_get_fractional_scale_120_from_monitor(rdp, config);
+ 
+ 	if (!match_position(rdp, &head->config, config))
+ 		changed = true;
+ 
+ 	if (!match_dimensions(rdp, &head->config, config)) {
++		weston_output_set_fractional_scale(head->base.output,
++						   scale_120);
+ 		mode.flags = WL_OUTPUT_MODE_PREFERRED;
+ 		mode.width = config->width;
+ 		mode.height = config->height;
+@@ -342,11 +371,11 @@ to_weston_coordinate(RdpPeerContext *peerContext, int32_t *x, int32_t *y, uint32
+ 			sx -= head->config.x;
+ 			sy -= head->config.y;
+ 			/* scale x/y to client output space. */
+-			sx *= scale;
+-			sy *= scale;
++			sx = rdp_roundf((float)sx * scale);
++			sy = rdp_roundf((float)sy * scale);
+ 			if (width && height) {
+-				*width *= scale;
+-				*height *= scale;
++				*width = (uint32_t)rdp_roundf((float)(*width) * scale);
++				*height = (uint32_t)rdp_roundf((float)(*height) * scale);
+ 			}
+ 			/* translate x/y to offset from this output on weston space. */
+ 			sx += output->x;
+@@ -379,12 +408,12 @@ to_client_coordinate(RdpPeerContext *peerContext, struct weston_output *output,
+ 		sx -= output->x;
+ 		sy -= output->y;
+ 		/* scale x/y to client output space. */
+-		sx *= scale;
+-		sy *= scale;
++		sx = rdp_roundf((float)sx * scale);
++		sy = rdp_roundf((float)sy * scale);
+ 
+ 		if (width && height) {
+-			*width *= scale;
+-			*height *= scale;
++			*width = (uint32_t)rdp_roundf((float)(*width) * scale);
++			*height = (uint32_t)rdp_roundf((float)(*height) * scale);
+ 		}
+ 		/* translate x/y to offset from this output on client space. */
+ 		sx += head->config.x;
+diff --git a/libweston/backend-rdp/rdprail.c b/libweston/backend-rdp/rdprail.c
+index 2240b945..3959c8bd 100644
+--- a/libweston/backend-rdp/rdprail.c
++++ b/libweston/backend-rdp/rdprail.c
+@@ -1390,8 +1390,8 @@ rdp_rail_update_cursor(struct weston_surface *surface)
+ 	weston_surface_get_content_size(surface,
+ 					&content_buffer_width,
+ 					&content_buffer_height);
+-	newClientPos.width = content_buffer_width;
+-	newClientPos.height = content_buffer_height;
++	newClientPos.width = surface->width;
++	newClientPos.height = surface->height;
+ 	if (surface->output)
+ 		to_client_coordinate(peer_ctx, surface->output,
+ 				     &newClientPos.x, &newClientPos.y, /* these are zero since position at client side doesn't matter */
+@@ -1399,6 +1399,7 @@ rdp_rail_update_cursor(struct weston_surface *surface)
+ 				     &newClientPos.height);
+ 
+ 	if (newPos.x < 0 || newPos.y < 0 || /* check if negative in weston space */
++	    content_buffer_width <= 0 || content_buffer_height <= 0 ||
+ 	    newClientPos.width <= 0 || newClientPos.height <= 0) {
+ 		isCursorHidden = TRUE;
+ 		rdp_debug_verbose(b, "CursorUpdate: hidden\n");
+@@ -1445,10 +1446,31 @@ rdp_rail_update_cursor(struct weston_surface *surface)
+ 			return -1;
+ 		}
+ 
++		int32_t hotspot_x = pointer ? pointer->hotspot_x : 0;
++		int32_t hotspot_y = pointer ? pointer->hotspot_y : 0;
++		if (surface->output) {
++			struct weston_head *head_iter;
++			wl_list_for_each(head_iter, &surface->output->head_list, output_link) {
++				struct rdp_head *head = to_rdp_head(head_iter);
++				float cscale = disp_get_client_scale_from_monitor(b, &head->config);
++				hotspot_x = rdp_roundf((float)hotspot_x * cscale);
++				hotspot_y = rdp_roundf((float)hotspot_y * cscale);
++				break;
++			}
++		}
++		if (hotspot_x < 0)
++			hotspot_x = 0;
++		if (hotspot_y < 0)
++			hotspot_y = 0;
++		if (hotspot_x >= (int32_t)newClientPos.width)
++			hotspot_x = (int32_t)newClientPos.width - 1;
++		if (hotspot_y >= (int32_t)newClientPos.height)
++			hotspot_y = (int32_t)newClientPos.height - 1;
++
+ 		pointerUpdate.xorBpp = cursorBpp * 8; /* Bits Per Pixel. */
+ 		pointerUpdate.cacheIndex = 0;
+-		pointerUpdate.hotSpotX = pointer ? pointer->hotspot_x : 0;
+-		pointerUpdate.hotSpotY = pointer ? pointer->hotspot_y : 0;
++		pointerUpdate.hotSpotX = hotspot_x;
++		pointerUpdate.hotSpotY = hotspot_y;
+ 		pointerUpdate.width = newClientPos.width;
+ 		pointerUpdate.height = newClientPos.height;
+ 		pointerUpdate.lengthAndMask = 0;
+@@ -2306,10 +2328,17 @@ rdp_rail_update_window(struct weston_surface *surface,
+ 	}
+ 
+ 	/* when window move to new output with different scale, refresh all state to client. */
+-	if (rail_state->output_scale != surface->output->current_scale) {
+-		rail_state->forceUpdateWindowState = true;
+-		rail_state->forceRecreateSurface = true;
+-		rail_state->output_scale = surface->output->current_scale;
++	if (surface->output) {
++		uint32_t output_scale_120 = surface->output->fractional_scale_120 ?
++			surface->output->fractional_scale_120 :
++			(uint32_t)(surface->output->current_scale * 120);
++		if (rail_state->output_scale != surface->output->current_scale ||
++		    rail_state->output_fractional_scale_120 != output_scale_120) {
++			rail_state->forceUpdateWindowState = true;
++			rail_state->forceRecreateSurface = true;
++			rail_state->output_scale = surface->output->current_scale;
++			rail_state->output_fractional_scale_120 = output_scale_120;
++		}
+ 	}
+ 
+ 	/* Adjust the Windows size and position on the screen */
+@@ -2624,12 +2653,31 @@ rdp_rail_update_window(struct weston_surface *surface,
+ 						&content_buffer_height);
+ 
+ 		/* scale window geometry to content buffer base */
+-		rdp_matrix_transform_position(&surface->surface_to_buffer_matrix,
+-					      &content_buffer_window_geometry.x,
+-					      &content_buffer_window_geometry.y);
+-		rdp_matrix_transform_position(&surface->surface_to_buffer_matrix,
+-					      &content_buffer_window_geometry.width,
+-					      &content_buffer_window_geometry.height);
++		{
++			int gx1 = content_buffer_window_geometry.x;
++			int gy1 = content_buffer_window_geometry.y;
++			int gx2 = content_buffer_window_geometry.x +
++				  content_buffer_window_geometry.width;
++			int gy2 = content_buffer_window_geometry.y +
++				  content_buffer_window_geometry.height;
++
++			rdp_matrix_transform_position(&surface->surface_to_buffer_matrix,
++						      &gx1, &gy1);
++			rdp_matrix_transform_position(&surface->surface_to_buffer_matrix,
++						      &gx2, &gy2);
++			if (gx1 < 0)
++				gx1 = 0;
++			if (gy1 < 0)
++				gy1 = 0;
++			if (gx2 > content_buffer_width)
++				gx2 = content_buffer_width;
++			if (gy2 > content_buffer_height)
++				gy2 = content_buffer_height;
++			content_buffer_window_geometry.x = gx1;
++			content_buffer_window_geometry.y = gy1;
++			content_buffer_window_geometry.width = gx2 > gx1 ? (gx2 - gx1) : 0;
++			content_buffer_window_geometry.height = gy2 > gy1 ? (gy2 - gy1) : 0;
++		}
+ 
+ 		/* copy buffer represents the buffer allocated to share with RDP client. */
+ 		/* this can be shared memory buffer or grfx channel surface */
+@@ -2760,11 +2808,19 @@ rdp_rail_update_window(struct weston_surface *surface,
+ 				damage_box.y2 = content_buffer_height;
+ 			} else if (damage_box.x2 > 0 && damage_box.y2 > 0) {
+ 				/* scale damage using surface to buffer matrix */
+-				rdp_matrix_transform_position(&surface->surface_to_buffer_matrix,
+-							      &damage_box.x1,
+-							      &damage_box.y1);
+-				rdp_matrix_transform_position(&surface->surface_to_buffer_matrix,
+-							      &damage_box.x2, &damage_box.y2);
++				rdp_matrix_transform_position_floor(&surface->surface_to_buffer_matrix,
++								    &damage_box.x1,
++								    &damage_box.y1);
++				rdp_matrix_transform_position_ceil(&surface->surface_to_buffer_matrix,
++								   &damage_box.x2, &damage_box.y2);
++				if (damage_box.x1 < 0)
++					damage_box.x1 = 0;
++				if (damage_box.y1 < 0)
++					damage_box.y1 = 0;
++				if (damage_box.x2 > content_buffer_width)
++					damage_box.x2 = content_buffer_width;
++				if (damage_box.y2 > content_buffer_height)
++					damage_box.y2 = content_buffer_height;
+ 			}
+ 			/* damage_box represents damaged area in contentBuffer */
+ 			/* if it's not remoting window shadow, exclude the area from damage_box */
+diff --git a/libweston/compositor.c b/libweston/compositor.c
+index 795e101c..cdf30be7 100644
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -194,6 +194,8 @@ weston_mode_switch_finish(struct weston_output *output,
+ 	wl_list_for_each(head, &output->head_list, output_link)
+ 		weston_mode_switch_send_events(head,
+ 					       mode_changed, scale_changed);
++
++	weston_compositor_update_fractional_scales(output->compositor);
+ }
+ 
+ static void
+@@ -565,6 +567,7 @@ weston_surface_create(struct weston_compositor *compositor)
+ 	weston_matrix_init(&surface->surface_to_buffer_matrix);
+ 
+ 	wl_list_init(&surface->pointer_constraints);
++	wl_list_init(&surface->fractional_scale_link);
+ 
+ 	surface->acquire_fence_fd = -1;
+ 
+@@ -1296,6 +1299,7 @@ weston_surface_assign_output(struct weston_surface *es)
+ 
+ 	es->output = new_output;
+ 	weston_surface_update_output_mask(es, mask);
++	weston_surface_update_fractional_scale(es);
+ }
+ 
+ /** Recalculate which output(s) the view is displayed on
+@@ -2272,6 +2276,8 @@ destroy_surface(struct wl_resource *resource)
+ 					  NULL);
+ 	}
+ 
++	weston_surface_destroy_fractional_scale(surface);
++
+ 	weston_surface_destroy(surface);
+ }
+ 
+@@ -5952,10 +5958,34 @@ weston_output_transform_scale_init(struct weston_output *output, uint32_t transf
+ 	output->native_scale = scale;
+ 	output->current_scale = scale;
+ 
+-	convert_size_by_transform_scale(&output->width, &output->height,
+-					output->current_mode->width,
+-					output->current_mode->height,
+-					transform, scale);
++	if (output->fractional_scale_120 > 0) {
++		int32_t mode_w = output->current_mode->width;
++		int32_t mode_h = output->current_mode->height;
++		int32_t lw = (int32_t)(((int64_t)mode_w * 120 +
++					output->fractional_scale_120 / 2) /
++				       output->fractional_scale_120);
++		int32_t lh = (int32_t)(((int64_t)mode_h * 120 +
++					output->fractional_scale_120 / 2) /
++				       output->fractional_scale_120);
++		switch (transform) {
++		case WL_OUTPUT_TRANSFORM_90:
++		case WL_OUTPUT_TRANSFORM_270:
++		case WL_OUTPUT_TRANSFORM_FLIPPED_90:
++		case WL_OUTPUT_TRANSFORM_FLIPPED_270:
++			output->width = lh;
++			output->height = lw;
++			break;
++		default:
++			output->width = lw;
++			output->height = lh;
++			break;
++		}
++	} else {
++		convert_size_by_transform_scale(&output->width, &output->height,
++						output->current_mode->width,
++						output->current_mode->height,
++						transform, scale);
++	}
+ }
+ 
+ static void
+@@ -6209,6 +6239,45 @@ weston_output_set_scale(struct weston_output *output,
+ 	output->scale = scale;
+ }
+ 
++WL_EXPORT void
++weston_output_set_fractional_scale(struct weston_output *output,
++				   uint32_t scale_120)
++{
++	struct weston_head *head;
++	struct wl_resource *resource;
++
++	if (output->fractional_scale_120 == scale_120)
++		return;
++
++	output->fractional_scale_120 = scale_120;
++
++	if (!output->enabled)
++		return;
++
++	weston_mode_switch_finish(output, 0, 0);
++
++	wl_list_for_each(head, &output->head_list, output_link) {
++		wl_resource_for_each(resource, &head->xdg_output_resource_list) {
++			zxdg_output_v1_send_logical_position(resource,
++							     output->x,
++							     output->y);
++			zxdg_output_v1_send_logical_size(resource,
++							 output->width,
++							 output->height);
++			if (wl_resource_get_version(resource) < 3)
++				zxdg_output_v1_send_done(resource);
++		}
++		wl_resource_for_each(resource, &head->resource_list) {
++			if (wl_resource_get_version(resource) >=
++			    WL_OUTPUT_DONE_SINCE_VERSION)
++				wl_output_send_done(resource);
++		}
++	}
++
++	wl_signal_emit(&output->compositor->output_resized_signal, output);
++	weston_compositor_update_fractional_scales(output->compositor);
++}
++
+ /** Sets the output transform for a given output.
+  *
+  * \param output    The weston_output object that the transform is set for.
+@@ -6524,6 +6593,7 @@ weston_output_enable(struct weston_output *output)
+ 	}
+ 
+ 	weston_compositor_add_output(output->compositor, output);
++	weston_compositor_update_fractional_scales(output->compositor);
+ 
+ 	head_names = weston_output_create_heads_string(output);
+ 	weston_log("Output '%s' enabled with head(s) %s\n",
+@@ -7524,6 +7594,7 @@ weston_compositor_create(struct wl_display *display,
+ 	wl_list_init(&ec->touch_binding_list);
+ 	wl_list_init(&ec->axis_binding_list);
+ 	wl_list_init(&ec->debug_binding_list);
++	wl_list_init(&ec->fractional_scale_list);
+ 
+ 	wl_list_init(&ec->plugin_api_list);
+ 
+@@ -7532,6 +7603,8 @@ weston_compositor_create(struct wl_display *display,
+ 
+ 	wl_data_device_manager_init(ec->wl_display);
+ 	weston_data_control_manager_init(ec->wl_display);
++	if (weston_fractional_scale_manager_init(ec) < 0)
++		goto fail;
+ 
+ 	wl_display_init_shm(ec->wl_display);
+ 
+diff --git a/libweston/fractional-scale.c b/libweston/fractional-scale.c
+new file mode 100644
+index 00000000..9ec0f12f
+--- /dev/null
++++ b/libweston/fractional-scale.c
+@@ -0,0 +1,220 @@
++/*
++ * Copyright © 2026 WSLg Contributors
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining
++ * a copy of this software and associated documentation files (the
++ * "Software"), to deal in the Software without restriction, including
++ * without limitation the rights to use, copy, modify, merge, publish,
++ * distribute, sublicense, and/or sell copies of the Software, and to
++ * permit persons to whom the Software is furnished to do so, subject to
++ * the following conditions:
++ *
++ * The above copyright notice and this permission notice (including the
++ * next paragraph) shall be included in all copies or substantial
++ * portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
++ * NONINFRINGEMENT.  IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
++ * BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
++ * ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++ * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++#include "config.h"
++
++#include <stdint.h>
++#include <stdlib.h>
++
++#include <libweston/libweston.h>
++#include "libweston-internal.h"
++#include "fractional-scale-v1-server-protocol.h"
++
++static uint32_t
++output_effective_scale_120(const struct weston_output *output)
++{
++	if (!output)
++		return 120;
++
++	if (output->fractional_scale_120 > 0)
++		return output->fractional_scale_120;
++
++	if (output->current_scale > 0)
++		return (uint32_t)output->current_scale * 120;
++
++	if (output->scale > 0)
++		return (uint32_t)output->scale * 120;
++
++	return 120;
++}
++
++static struct weston_output *
++surface_resolve_scale_output(struct weston_surface *surface)
++{
++	struct weston_output *output;
++
++	if (surface->output)
++		return surface->output;
++
++	wl_list_for_each(output, &surface->compositor->output_list, link) {
++		if (output->enabled)
++			return output;
++	}
++
++	return NULL;
++}
++
++void
++weston_surface_update_fractional_scale(struct weston_surface *surface)
++{
++	struct weston_output *output;
++	uint32_t scale_120;
++
++	if (!surface || !surface->fractional_scale_resource)
++		return;
++
++	output = surface_resolve_scale_output(surface);
++	scale_120 = output_effective_scale_120(output);
++
++	if (surface->preferred_fractional_scale_120 == scale_120)
++		return;
++
++	surface->preferred_fractional_scale_120 = scale_120;
++	wp_fractional_scale_v1_send_preferred_scale(
++		surface->fractional_scale_resource, scale_120);
++}
++
++void
++weston_compositor_update_fractional_scales(struct weston_compositor *ec)
++{
++	struct weston_surface *surface, *tmp;
++
++	wl_list_for_each_safe(surface, tmp, &ec->fractional_scale_list,
++			      fractional_scale_link) {
++		weston_surface_update_fractional_scale(surface);
++	}
++}
++
++void
++weston_surface_destroy_fractional_scale(struct weston_surface *surface)
++{
++	if (!surface->fractional_scale_resource)
++		return;
++
++	wl_resource_set_user_data(surface->fractional_scale_resource, NULL);
++	surface->fractional_scale_resource = NULL;
++	surface->preferred_fractional_scale_120 = 0;
++	wl_list_remove(&surface->fractional_scale_link);
++	wl_list_init(&surface->fractional_scale_link);
++}
++
++static void
++destroy_fractional_scale(struct wl_resource *resource)
++{
++	struct weston_surface *surface = wl_resource_get_user_data(resource);
++
++	if (!surface)
++		return;
++
++	surface->fractional_scale_resource = NULL;
++	surface->preferred_fractional_scale_120 = 0;
++	wl_list_remove(&surface->fractional_scale_link);
++	wl_list_init(&surface->fractional_scale_link);
++}
++
++static void
++fractional_scale_destroy(struct wl_client *client,
++			 struct wl_resource *resource)
++{
++	wl_resource_destroy(resource);
++}
++
++static const struct wp_fractional_scale_v1_interface fractional_scale_interface = {
++	fractional_scale_destroy,
++};
++
++static void
++fractional_scale_manager_destroy(struct wl_client *client,
++				 struct wl_resource *resource)
++{
++	wl_resource_destroy(resource);
++}
++
++static void
++fractional_scale_manager_get_fractional_scale(struct wl_client *client,
++					      struct wl_resource *manager,
++					      uint32_t id,
++					      struct wl_resource *surface_resource)
++{
++	struct weston_surface *surface =
++		wl_resource_get_user_data(surface_resource);
++	struct wl_resource *resource;
++
++	if (!surface)
++		return;
++
++	if (surface->fractional_scale_resource) {
++		wl_resource_post_error(
++			manager,
++			WP_FRACTIONAL_SCALE_MANAGER_V1_ERROR_FRACTIONAL_SCALE_EXISTS,
++			"the surface already has a fractional_scale object associated");
++		return;
++	}
++
++	resource = wl_resource_create(client,
++				      &wp_fractional_scale_v1_interface,
++				      wl_resource_get_version(manager), id);
++	if (resource == NULL) {
++		wl_client_post_no_memory(client);
++		return;
++	}
++
++	wl_resource_set_implementation(resource, &fractional_scale_interface,
++				       surface, destroy_fractional_scale);
++
++	surface->fractional_scale_resource = resource;
++	surface->preferred_fractional_scale_120 = 0;
++	wl_list_remove(&surface->fractional_scale_link);
++	wl_list_insert(&surface->compositor->fractional_scale_list,
++		       &surface->fractional_scale_link);
++
++	weston_surface_update_fractional_scale(surface);
++}
++
++static const struct wp_fractional_scale_manager_v1_interface
++fractional_scale_manager_interface = {
++	fractional_scale_manager_destroy,
++	fractional_scale_manager_get_fractional_scale,
++};
++
++static void
++bind_fractional_scale_manager(struct wl_client *client,
++			      void *data, uint32_t version, uint32_t id)
++{
++	struct wl_resource *resource;
++
++	resource = wl_resource_create(client,
++				      &wp_fractional_scale_manager_v1_interface,
++				      version, id);
++	if (resource == NULL) {
++		wl_client_post_no_memory(client);
++		return;
++	}
++
++	wl_resource_set_implementation(resource,
++				       &fractional_scale_manager_interface,
++				       data, NULL);
++}
++
++int
++weston_fractional_scale_manager_init(struct weston_compositor *ec)
++{
++	if (!wl_global_create(ec->wl_display,
++			      &wp_fractional_scale_manager_v1_interface, 1,
++			      ec, bind_fractional_scale_manager))
++		return -1;
++
++	return 0;
++}
+diff --git a/libweston/libweston-internal.h b/libweston/libweston-internal.h
+index 7478e8f8..6527b6f9 100644
+--- a/libweston/libweston-internal.h
++++ b/libweston/libweston-internal.h
+@@ -332,4 +332,16 @@ wl_data_device_manager_init(struct wl_display *display);
+ int
+ weston_data_control_manager_init(struct wl_display *display);
+ 
++int
++weston_fractional_scale_manager_init(struct weston_compositor *ec);
++
++void
++weston_surface_update_fractional_scale(struct weston_surface *surface);
++
++void
++weston_compositor_update_fractional_scales(struct weston_compositor *ec);
++
++void
++weston_surface_destroy_fractional_scale(struct weston_surface *surface);
++
+ #endif
+diff --git a/libweston/meson.build b/libweston/meson.build
+index 2070e44f..6454e52f 100644
+--- a/libweston/meson.build
++++ b/libweston/meson.build
+@@ -16,6 +16,7 @@ srcs_libweston = [
+ 	'content-protection.c',
+ 	'data-device.c',
+ 	'data-control.c',
++	'fractional-scale.c',
+ 	'input.c',
+ 	'linux-dmabuf.c',
+ 	'linux-explicit-synchronization.c',
+@@ -66,6 +67,8 @@ srcs_libweston = [
+ 	weston_debug_server_protocol_h,
+ 	wlr_data_control_unstable_v1_protocol_c,
+ 	wlr_data_control_unstable_v1_server_protocol_h,
++	fractional_scale_v1_protocol_c,
++	fractional_scale_v1_server_protocol_h,
+ 	weston_direct_display_protocol_c,
+ 	weston_direct_display_server_protocol_h,
+ ]
+diff --git a/protocol/fractional-scale-v1.xml b/protocol/fractional-scale-v1.xml
+new file mode 100644
+index 00000000..747ef81a
+--- /dev/null
++++ b/protocol/fractional-scale-v1.xml
+@@ -0,0 +1,92 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="fractional_scale_v1">
++  <copyright>
++    Copyright © 2022 Kenny Levinsen
++
++    Permission is hereby granted, free of charge, to any person obtaining a
++    copy of this software and associated documentation files (the "Software"),
++    to deal in the Software without restriction, including without limitation
++    the rights to use, copy, modify, merge, publish, distribute, sublicense,
++    and/or sell copies of the Software, and to permit persons to whom the
++    Software is furnished to do so, subject to the following conditions:
++
++    The above copyright notice and this permission notice (including the next
++    paragraph) shall be included in all copies or substantial portions of the
++    Software.
++
++    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++    DEALINGS IN THE SOFTWARE.
++  </copyright>
++
++  <description summary="Protocol for requesting fractional surface scales">
++    This protocol allows a compositor to suggest for surfaces to render at
++    fractional scales.
++
++    A client can submit scaled content by utilizing wp_viewport. This is done by
++    running the output mode scaling computations in the appropriate fractional
++    scale and attaching a buffer of that size while setting the viewport
++    destination size to the unscaled logical size.
++  </description>
++
++  <interface name="wp_fractional_scale_manager_v1" version="1">
++    <description summary="fractional surface scale information">
++      A global interface for requesting surfaces to use fractional scales.
++    </description>
++
++    <request name="destroy" type="destructor">
++      <description summary="unbind the fractional surface scale interface">
++        Informs the server that the client will not be using this protocol
++        object anymore. This does not affect any other objects,
++        wp_fractional_scale_v1 objects included.
++      </description>
++    </request>
++
++    <enum name="error">
++      <entry name="fractional_scale_exists" value="0"
++        summary="the surface already has a fractional_scale object associated"/>
++    </enum>
++
++    <request name="get_fractional_scale">
++      <description summary="extend surface interface for scale information">
++        Create an add-on object for the the wl_surface to let the compositor
++        request fractional scales. If the given wl_surface already has a
++        wp_fractional_scale_v1 object associated, the fractional_scale_exists
++        protocol error is raised.
++      </description>
++      <arg name="id" type="new_id" interface="wp_fractional_scale_v1"
++        summary="the new surface scale info interface id"/>
++      <arg name="surface" type="object" interface="wl_surface"
++        summary="the surface"/>
++    </request>
++  </interface>
++
++  <interface name="wp_fractional_scale_v1" version="1">
++    <description summary="fractional scale interface to a wl_surface">
++      An additional interface to a wl_surface object which allows the compositor
++      to inform the client of the preferred scale.
++    </description>
++
++    <request name="destroy" type="destructor">
++      <description summary="remove surface scale information for surface">
++        Destroy the fractional scale object. When this object is destroyed,
++        preferred_scale events will no longer be sent.
++      </description>
++    </request>
++
++    <event name="preferred_scale">
++      <description summary="notify of new preferred scale">
++        Notification of a new preferred scale for this surface that the
++        compositor suggests that the client should use.
++
++        The sent scale is the numerator of a fraction with a denominator of 120.
++      </description>
++      <arg name="scale" type="uint"
++        summary="the new preferred scale"/>
++    </event>
++  </interface>
++</protocol>
+diff --git a/protocol/meson.build b/protocol/meson.build
+index 3a6d6345..0cb092b5 100644
+--- a/protocol/meson.build
++++ b/protocol/meson.build
+@@ -41,6 +41,7 @@ generated_protocols = [
+ 	[ 'xdg-shell', 'v6' ],
+ 	[ 'xdg-shell', 'stable' ],
+ 	[ 'wlr-data-control-unstable-v1', 'internal' ],
++	[ 'fractional-scale-v1', 'internal' ],
+ ]
+ 
+ foreach proto: generated_protocols
