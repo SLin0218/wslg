@@ -1,3 +1,52 @@
+# WSLg Custom Fork 特性说明
+
+本仓库基于 [`microsoft/wslg`](https://github.com/microsoft/wslg) 维护，通过 GitHub Actions 构建自定义 `system_x64.vhd`，重点增强 **原生 Wayland 中文输入法（Fcitx5）**、**现代 Wayland / Electron / Chromium / JetBrains 应用兼容性**、**双向图片与命令行剪贴板** 以及 **清晰的小数 HiDPI 缩放**。完整维护记录见 [FORK.md](FORK.md) 与 [patches/weston/README.md](patches/weston/README.md)。
+
+## WSLg 侧已合入的增强
+
+| 来源 | 涉及文件 | 特性说明 |
+|---|---|---|
+| [microsoft/wslg#1486](https://github.com/microsoft/wslg/pull/1486) | `config/weston.ini` | 开启 `[input-method] allow-external=true`，允许发行版内的外部输入法绑定 `input-method-v1` |
+| [microsoft/wslg#1436](https://github.com/microsoft/wslg/pull/1436) | `WSLGd/ProcessMonitor.cpp` | 增加进程崩溃重启总次数上限（`c_maxTotalCrashes=50`），避免崩溃死循环 |
+| [microsoft/wslg#1333](https://github.com/microsoft/wslg/pull/1333) | `WSLGd/main.cpp` | 将 `XDG_RUNTIME_DIR` 目录权限由 `0777` 收紧为 `0700` |
+
+## Weston 补丁序列特性（`0001`–`0014`）
+
+| 补丁 | 来源 | 特性与修复说明 |
+|---|---|---|
+| `0001` | [weston-mirror#168](https://github.com/microsoft/weston-mirror/pull/168) | **Wayland 输入法桥接**：`text-backend` 桥接 `zwp_text_input_v3` ↔ `zwp_input_method_v1`，使 GTK4、Qt6、JetBrains Runtime、Chromium/Electron 等现代 Wayland 客户端可使用 Fcitx5 等输入法 |
+| `0002` | [weston-mirror#169](https://github.com/microsoft/weston-mirror/pull/169) | **输入法候选窗独立窗口**：`rdprail-shell` 为外部输入法候选窗提供独立 RAIL 窗口，避免候选框被裁剪或遮挡 |
+| `0003` | [weston-mirror#166](https://github.com/microsoft/weston-mirror/pull/166) | **剪贴板 fd 崩溃修复**：修复 `rdp-backend` 剪贴板文件描述符管理缺陷（wslg#1407，如 IDEA 复制粘贴崩溃） |
+| `0004` | [weston-mirror#172](https://github.com/microsoft/weston-mirror/pull/172) | **弹窗定位与状态同步**：改进 RDP 弹窗坐标约束与窗口状态同步（wslg#1439/#1265/#1299，修复 GTK4 弹窗/子菜单位置异常） |
+| `0005` | 本仓库 | **修复 IDEA 弹窗闪退**：popup 无 buffer 判定改用 `width_from_buffer`，解决 `#172` 合入后菜单/搜索框闪退问题 |
+| `0006` | 本仓库 | **修复弹窗层级遮挡**：将 `xdg_popup` 的 RAIL owner 设为父窗口，避免输入法候选框弹出时搜索框等弹窗被主窗口盖住 |
+| `0007` | 本仓库 | **修复剪贴板跨线程段错误**：Windows 侧剪贴板数据响应改在 compositor 线程注册 fd，消除 `#166` 之后仍存在的 `wl_event_source_remove(NULL)` 竞态崩溃 |
+| `0008` | 本仓库 | **忽略过期桌面工作区**：`rdprail-shell` 丢弃未覆盖输出中心点的异常工作区，修复外接显示器重连后菜单弹窗被挤出窗口的问题 |
+| `0009` | 本仓库 | **按需诊断日志（默认关闭）**：`WESTON_WSLG_CRASH_BT=1` 记录致命信号与 backtrace 到 `/mnt/wslg/weston-crash.log`；`WESTON_WSLG_TRACE_XWM=1` 记录 XWM 装饰几何差异日志 |
+| `0010` | 本仓库 | **双向 PNG 图片剪贴板**：在 `rdpclip` 与 XWayland 中支持 `image/png`（含 Windows DIB/PNG 编解码转换），实现 Windows 与 Linux 应用间直接复制粘贴图片与截图 |
+| `0011` | 本仓库 | **`xdg-shell` v3 弹窗重定位**：支持 `xdg_popup.reposition` 与 `xdg_positioner` 的 `set_reactive` / `set_parent_size` / `set_parent_configure`，改善现代应用动态菜单与浮层定位 |
+| `0012` | 本仓库 | **支持 `wlr-data-control-v1` 协议**：实现 `zwlr_data_control_manager_v1`，支持 `wl-copy` / `wl-paste` 等命令行剪贴板工具及无窗口后台剪贴板管理器 |
+| `0013` | 本仓库 | **修复弹窗点击失焦**：点击 `xdg_popup` RAIL 窗口时保持根 toplevel 激活状态，修复 Chromium / Brave / Electron 工具栏与扩展弹窗点击即关闭的问题 |
+| `0014` | 本仓库 | **`wp_fractional_scale_v1` 与按客户端隔离的小数 HiDPI 缩放**：支持标准小数缩放协议并在多显示器间按屏幕实际 Windows 缩放比例独立切换（如 150% 内置屏 + 100% 外接屏）；开启后，支持协议的现代 Wayland 应用（Alacritty、Brave、Chromium、Qt6、GTK4 等）按 view 独立缩放实现 1:1 物理像素锐利渲染，而 GTK3（如 Emacs pgtk）与 XWayland 应用保持 1:1 物理像素零缩放，避免非整数缩放模糊 |
+
+## 快速部署与配置
+
+1. 通过 GitHub Actions 运行 [`.github/workflows/build-wayland-ime.yml`](.github/workflows/build-wayland-ime.yml) 构建并下载 `system_x64.vhd`。
+2. 在 Windows `%USERPROFILE%\.wslconfig` 的 `[wsl2]` 段中指定自定义镜像：
+   ```ini
+   [wsl2]
+   systemDistro=C:/Users/<YourUser>/wsl/system_x64.vhd
+   ```
+3. 如需启用 `0014` 补丁的小数 HiDPI 缩放，在 Windows `%USERPROFILE%\.wslgconfig` 中添加（注意不要包含空行和 `#` 注释）：
+   ```ini
+   [system-distro-env]
+   WESTON_RDP_HI_DPI_SCALING=true
+   WESTON_RDP_FRACTIONAL_HI_DPI_SCALING=true
+   ```
+4. 在 Windows PowerShell 执行 `wsl --shutdown` 重启 WSL 生效；删掉 `systemDistro=` 并重启即可随时回滚官方版。
+
+---
+
 # Welcome to WSLg
 WSLg is short for *Windows Subsystem for Linux GUI* and the purpose of the project is to enable support for running Linux GUI applications (X11 and Wayland) on Windows in a fully integrated desktop experience. 
 
