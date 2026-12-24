@@ -10,7 +10,7 @@
 | [microsoft/wslg#1436](https://github.com/microsoft/wslg/pull/1436) | `WSLGd/ProcessMonitor.cpp` | 增加进程崩溃重启总次数上限（`c_maxTotalCrashes=50`），避免崩溃死循环 |
 | [microsoft/wslg#1333](https://github.com/microsoft/wslg/pull/1333) | `WSLGd/main.cpp` | 将 `XDG_RUNTIME_DIR` 目录权限由 `0777` 收紧为 `0700` |
 
-## Weston 补丁序列特性（`0001`–`0016`）
+## Weston 补丁序列特性（`0001`–`0014`）
 
 | 补丁 | 来源 | 特性与修复说明 |
 |---|---|---|
@@ -26,10 +26,8 @@
 | `0010` | 本仓库 | **双向 PNG 图片剪贴板**：在 `rdpclip` 与 XWayland 中支持 `image/png`（含 Windows DIB/PNG 编解码转换），实现 Windows 与 Linux 应用间直接复制粘贴图片与截图 |
 | `0011` | 本仓库 | **`xdg-shell` v3 弹窗重定位**：支持 `xdg_popup.reposition` 与 `xdg_positioner` 的 `set_reactive` / `set_parent_size` / `set_parent_configure`，改善现代应用动态菜单与浮层定位 |
 | `0012` | 本仓库 | **支持 `wlr-data-control-v1` 协议**：实现 `zwlr_data_control_manager_v1`，支持 `wl-copy` / `wl-paste` 等命令行剪贴板工具及无窗口后台剪贴板管理器 |
-| `0013` | 本仓库 | **弹窗激活回退尝试**：在 `rdprail-shell` 中尝试点击弹窗时保持根 toplevel 激活（已被 `0015` 彻底修正并完善） |
-| `0014` | 本仓库 | **`wp_fractional_scale_v1` 与按客户端隔离的小数 HiDPI 缩放**：支持标准小数缩放协议并在多显示器间按屏幕实际 Windows 缩放比例独立切换（如 150% 内置屏 + 100% 外接屏）；开启后，支持协议的现代 Wayland 应用（Alacritty、Brave、Chromium、Qt6、GTK4 等）按 view 独立缩放实现 1:1 物理像素锐利渲染，而 GTK3（如 Emacs pgtk）与 XWayland 应用保持 1:1 物理像素零缩放，避免非整数缩放模糊 |
-| `0015` | 本仓库 | **弹窗与气泡 RAIL 窗口样式与激活回溯**：为 `xdg_popup` 与 `wl_subsurface` 的 RAIL 窗口设置 `WS_POPUP` + `WS_EX_NOACTIVATE \| WS_EX_TOOLWINDOW`，并在 `get_shell_surface()` 之前先沿 subsurface/popup 链回溯根 toplevel（修正 `0013` 死代码） |
-| `0016` | 本仓库 | **根治扩展弹窗/气泡点击失焦关闭**：针对 `msrdc.exe` 在 `WS_EX_NOACTIVATE` 下仍激活被点击的 `sub-surface` HWND 并先发 `RAIL_ORDER_ACTIVATE(parent, enabled=0)` 的问题，对 `enabled=0` 增加 80ms 延迟去抖（收到 `enabled=1` 或鼠标按下立即取消）；同时在 `rdprail-shell` 的 `activate()` 中始终将键盘焦点保持在根 toplevel 并在 `handle_keyboard_focus()` 跳过同窗口重激活，彻底消除点击 Brave / Chromium / Electron 工具栏扩展气泡时的 `wl_keyboard.leave` 与 `activated=false` 秒关问题 |
+| `0013` | 本仓库 | **修复弹窗与气泡点击失焦关闭**：为 `xdg_popup` 与 `wl_subsurface` RAIL 窗口设置 `WS_POPUP` + `WS_EX_NOACTIVATE \| WS_EX_TOOLWINDOW`，对 `msrdc.exe` 下发的 `RAIL_ORDER_ACTIVATE(enabled=0)` 增加 80ms 延迟去抖（收到 `enabled=1` 或鼠标按下立即取消），并在 `rdprail-shell` 中先沿 subsurface/popup 链回溯根 toplevel、保持键盘焦点在根 toplevel 且跳过同窗口重激活，彻底修复 Brave / Chromium / Electron 工具栏扩展弹窗与下拉菜单点击内容即失焦关闭的问题 |
+| `0014` | 本仓库 | **`wp_fractional_scale_v1`、按客户端隔离的小数 HiDPI 缩放与休眠缩放保持**：支持标准小数缩放协议并在多显示器间按屏幕实际 Windows 缩放比例独立切换（如 150% 内置屏 + 100% 外接屏）；开启后，支持协议的现代 Wayland 应用（Alacritty、Brave、Chromium、Qt6、GTK4 等）按 view 独立缩放实现 1:1 物理像素锐利渲染，而 GTK3（如 Emacs pgtk）与 XWayland 应用保持 1:1 物理像素零缩放；同时缓存各显示器有效 `desktopScaleFactor`（`100–500`），修复 Windows 休眠/睡眠恢复时 `msrdc.exe` 上报 `desktopScaleFactor: 0` 导致所有应用掉回 1x 的问题（wslg#1504） |
 
 ## 快速部署与配置
 

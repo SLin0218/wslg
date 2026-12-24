@@ -91,7 +91,7 @@ index 9794c600..0800dc01 100644
  
  		/* Notify clients for updated resolution/scale. */
 diff --git a/include/libweston/backend-rdp.h b/include/libweston/backend-rdp.h
-index 932dbd76..6979c965 100644
+index aefa20e0..b118c983 100644
 --- a/include/libweston/backend-rdp.h
 +++ b/include/libweston/backend-rdp.h
 @@ -248,6 +248,7 @@ struct weston_surface_rail_state {
@@ -156,10 +156,36 @@ index 9b2d80ab..8fd4c51a 100644
  weston_output_set_transform(struct weston_output *output,
  			    uint32_t transform);
 diff --git a/libweston/backend-rdp/rdp.h b/libweston/backend-rdp/rdp.h
-index 6ea7eb87..214e1f2a 100644
+index f0e01868..7ea6f2a8 100644
 --- a/libweston/backend-rdp/rdp.h
 +++ b/libweston/backend-rdp/rdp.h
-@@ -407,6 +407,9 @@ disp_get_client_scale_from_monitor(struct rdp_backend *b, const rdpMonitor *conf
+@@ -86,6 +86,16 @@ struct rdp_id_manager {
+ 	struct hash_table *hash_table;
+ };
+ 
++struct rdp_monitor_scale_cache {
++	int32_t width;
++	int32_t height;
++	uint32_t physicalWidth;
++	uint32_t physicalHeight;
++	bool is_primary;
++	uint32_t desktopScaleFactor;
++	uint32_t deviceScaleFactor;
++};
++
+ struct rdp_backend {
+ 	struct weston_backend base;
+ 	struct weston_compositor *compositor;
+@@ -144,6 +154,8 @@ struct rdp_backend {
+ 	int rdp_monitor_refresh_rate;
+ 
+ 	struct weston_surface *proxy_surface;
++	struct rdp_monitor_scale_cache cached_monitor_scales[RDP_MAX_MONITOR];
++	size_t cached_monitor_scale_count;
+ 
+ #ifdef HAVE_FREERDP_RDPAPPLIST_H
+ 	/* import from libfreerdp-server2.so */
+@@ -410,6 +422,9 @@ disp_get_client_scale_from_monitor(struct rdp_backend *b, const rdpMonitor *conf
  int
  disp_get_output_scale_from_monitor(struct rdp_backend *b, const rdpMonitor *config);
  
@@ -169,7 +195,7 @@ index 6ea7eb87..214e1f2a 100644
  // rdpclip.c
  int rdp_clipboard_init(freerdp_peer* client);
  void rdp_clipboard_destroy(RdpPeerContext *peerCtx);
-@@ -429,6 +432,44 @@ to_rdp_backend(struct weston_compositor *base)
+@@ -432,6 +447,44 @@ to_rdp_backend(struct weston_compositor *base)
  	return container_of(base->backend, struct rdp_backend, base);
  }
  
@@ -214,7 +240,7 @@ index 6ea7eb87..214e1f2a 100644
  static inline void
  rdp_matrix_transform_position(struct weston_matrix *matrix, int *x, int *y)
  {
-@@ -439,8 +480,38 @@ rdp_matrix_transform_position(struct weston_matrix *matrix, int *x, int *y)
+@@ -442,8 +495,38 @@ rdp_matrix_transform_position(struct weston_matrix *matrix, int *x, int *y)
  		v.f[2] = 0.0f;
  		v.f[3] = 1.0f;
  		weston_matrix_transform(matrix, &v);
@@ -256,7 +282,7 @@ index 6ea7eb87..214e1f2a 100644
  }
  
 diff --git a/libweston/backend-rdp/rdpdisp.c b/libweston/backend-rdp/rdpdisp.c
-index 693e2f0e..6e126081 100644
+index 693e2f0e..eb9f86f6 100644
 --- a/libweston/backend-rdp/rdpdisp.c
 +++ b/libweston/backend-rdp/rdpdisp.c
 @@ -51,7 +51,10 @@ disp_get_client_scale_from_monitor(struct rdp_backend *b, const rdpMonitor *conf
@@ -271,7 +297,7 @@ index 693e2f0e..6e126081 100644
  		else if (b->enable_fractional_hi_dpi_roundup)
  			return (float)(int)((config->attributes.desktopScaleFactor + 50) / 100);
  		else
-@@ -64,7 +67,28 @@ disp_get_client_scale_from_monitor(struct rdp_backend *b, const rdpMonitor *conf
+@@ -64,7 +67,192 @@ disp_get_client_scale_from_monitor(struct rdp_backend *b, const rdpMonitor *conf
  int
  disp_get_output_scale_from_monitor(struct rdp_backend *b, const rdpMonitor *config)
  {
@@ -298,10 +324,174 @@ index 693e2f0e..6e126081 100644
 +
 +	scale_120 = (pct * 120 + 50) / 100;
 +	return scale_120 >= 120 ? scale_120 : 120;
++}
++
++static bool
++disp_is_valid_scale_factor(uint32_t scale)
++{
++	/* Per [MS-RDPEDISP] 2.2.2.2.1, DesktopScaleFactor is 100..500;
++	 * 0 means unspecified/unavailable (e.g. during suspend/hibernate resume). */
++	return scale >= 100 && scale <= 500;
++}
++
++static void
++disp_cache_monitor_scale(struct rdp_backend *b, const rdpMonitor *m)
++{
++	size_t i;
++	struct rdp_monitor_scale_cache *slot = NULL;
++
++	if (!b || !m || m->width <= 0 || m->height <= 0)
++		return;
++	if (!disp_is_valid_scale_factor(m->attributes.desktopScaleFactor))
++		return;
++
++	for (i = 0; i < b->cached_monitor_scale_count; i++) {
++		struct rdp_monitor_scale_cache *c = &b->cached_monitor_scales[i];
++
++		if (c->is_primary == (bool)m->is_primary &&
++		    c->width == m->width &&
++		    c->height == m->height &&
++		    c->physicalWidth == m->attributes.physicalWidth &&
++		    c->physicalHeight == m->attributes.physicalHeight) {
++			slot = c;
++			break;
++		}
++		if (m->is_primary && c->is_primary)
++			slot = c;
++	}
++
++	if (!slot) {
++		if (b->cached_monitor_scale_count < RDP_MAX_MONITOR)
++			slot = &b->cached_monitor_scales[b->cached_monitor_scale_count++];
++		else
++			slot = &b->cached_monitor_scales[RDP_MAX_MONITOR - 1];
++	}
++
++	slot->width = m->width;
++	slot->height = m->height;
++	slot->physicalWidth = m->attributes.physicalWidth;
++	slot->physicalHeight = m->attributes.physicalHeight;
++	slot->is_primary = (bool)m->is_primary;
++	slot->desktopScaleFactor = m->attributes.desktopScaleFactor;
++	slot->deviceScaleFactor = m->attributes.deviceScaleFactor;
++}
++
++static bool
++disp_lookup_cached_monitor_scale(struct rdp_backend *b,
++				 const rdpMonitor *m,
++				 uint32_t *desktop_scale,
++				 uint32_t *device_scale)
++{
++	struct weston_head *iter;
++	const rdpMonitor *primary_head_cfg = NULL;
++	const struct rdp_monitor_scale_cache *best_cache = NULL;
++	int best_score = 0;
++	size_t i;
++
++	if (!b || !m)
++		return false;
++
++	/* First check currently attached heads */
++	wl_list_for_each(iter, &b->compositor->head_list, compositor_link) {
++		struct rdp_head *head = to_rdp_head(iter);
++
++		if (!disp_is_valid_scale_factor(head->config.attributes.desktopScaleFactor))
++			continue;
++
++		if ((head->config.is_primary == m->is_primary &&
++		     head->config.width == m->width &&
++		     head->config.height == m->height) ||
++		    (head->config.x == m->x &&
++		     head->config.y == m->y &&
++		     head->config.width == m->width &&
++		     head->config.height == m->height)) {
++			*desktop_scale = head->config.attributes.desktopScaleFactor;
++			*device_scale = head->config.attributes.deviceScaleFactor;
++			return true;
++		}
++		if (m->is_primary && head->config.is_primary)
++			primary_head_cfg = &head->config;
++	}
++
++	if (primary_head_cfg) {
++		*desktop_scale = primary_head_cfg->attributes.desktopScaleFactor;
++		*device_scale = primary_head_cfg->attributes.deviceScaleFactor;
++		return true;
++	}
++
++	/* Fall back to cached scales in case heads were destroyed/recreated on suspend */
++	for (i = 0; i < b->cached_monitor_scale_count; i++) {
++		const struct rdp_monitor_scale_cache *c = &b->cached_monitor_scales[i];
++		int score = 0;
++
++		if (!disp_is_valid_scale_factor(c->desktopScaleFactor))
++			continue;
++
++		if (c->is_primary == (bool)m->is_primary &&
++		    c->width == m->width &&
++		    c->height == m->height &&
++		    c->physicalWidth == m->attributes.physicalWidth &&
++		    c->physicalHeight == m->attributes.physicalHeight)
++			score = 4;
++		else if (c->is_primary == (bool)m->is_primary &&
++			 c->width == m->width &&
++			 c->height == m->height)
++			score = 3;
++		else if (c->width == m->width &&
++			 c->height == m->height &&
++			 c->physicalWidth == m->attributes.physicalWidth &&
++			 c->physicalHeight == m->attributes.physicalHeight)
++			score = 2;
++		else if (m->is_primary && c->is_primary)
++			score = 1;
++
++		if (score > best_score) {
++			best_score = score;
++			best_cache = c;
++		}
++	}
++
++	if (best_cache) {
++		*desktop_scale = best_cache->desktopScaleFactor;
++		*device_scale = best_cache->deviceScaleFactor;
++		return true;
++	}
++
++	return false;
++}
++
++static void
++disp_preserve_monitor_scale_factors(struct rdp_backend *b,
++				    rdpMonitor *monitors,
++				    uint32_t count)
++{
++	uint32_t i;
++
++	for (i = 0; i < count; i++) {
++		if (disp_is_valid_scale_factor(monitors[i].attributes.desktopScaleFactor)) {
++			disp_cache_monitor_scale(b, &monitors[i]);
++		} else {
++			uint32_t cached_desktop = 0;
++			uint32_t cached_device = 0;
++
++			if (disp_lookup_cached_monitor_scale(b, &monitors[i],
++							     &cached_desktop,
++							     &cached_device)) {
++				rdp_debug(b,
++					  "Preserving cached desktopScaleFactor:%u (deviceScaleFactor:%u) for rdpMonitor[%u] (client reported %u)\n",
++					  cached_desktop, cached_device, i,
++					  monitors[i].attributes.desktopScaleFactor);
++				monitors[i].attributes.desktopScaleFactor = cached_desktop;
++				if (!disp_is_valid_scale_factor(monitors[i].attributes.deviceScaleFactor) &&
++				    cached_device > 0)
++					monitors[i].attributes.deviceScaleFactor = cached_device;
++			}
++		}
++	}
  }
  
  static bool
-@@ -81,10 +105,13 @@ match_dimensions(struct rdp_backend *rdp, rdpMonitor *a, rdpMonitor *b)
+@@ -81,10 +269,13 @@ match_dimensions(struct rdp_backend *rdp, rdpMonitor *a, rdpMonitor *b)
  {
  	int scale_a = disp_get_output_scale_from_monitor(rdp, a);
  	int scale_b = disp_get_output_scale_from_monitor(rdp, b);
@@ -316,7 +506,7 @@ index 693e2f0e..6e126081 100644
  		return false;
  
  	return true;
-@@ -121,15 +148,19 @@ update_head(struct rdp_backend *rdp, struct rdp_head *head, rdpMonitor *config)
+@@ -121,15 +312,25 @@ update_head(struct rdp_backend *rdp, struct rdp_head *head, rdpMonitor *config)
  {
  	struct weston_mode mode = {};
  	int scale;
@@ -324,6 +514,12 @@ index 693e2f0e..6e126081 100644
  	bool changed = false;
  
  	head->matched = true;
++	if (!disp_is_valid_scale_factor(config->attributes.desktopScaleFactor) &&
++	    disp_is_valid_scale_factor(head->config.attributes.desktopScaleFactor))
++		config->attributes.desktopScaleFactor = head->config.attributes.desktopScaleFactor;
++	if (!disp_is_valid_scale_factor(config->attributes.deviceScaleFactor) &&
++	    disp_is_valid_scale_factor(head->config.attributes.deviceScaleFactor))
++		config->attributes.deviceScaleFactor = head->config.attributes.deviceScaleFactor;
  	scale = disp_get_output_scale_from_monitor(rdp, config);
 +	scale_120 = disp_get_fractional_scale_120_from_monitor(rdp, config);
  
@@ -336,7 +532,19 @@ index 693e2f0e..6e126081 100644
  		mode.flags = WL_OUTPUT_MODE_PREFERRED;
  		mode.width = config->width;
  		mode.height = config->height;
-@@ -342,11 +373,11 @@ to_weston_coordinate(RdpPeerContext *peerContext, int32_t *x, int32_t *y, uint32
+@@ -298,6 +499,11 @@ handle_adjust_monitor_layout(freerdp_peer *client, int monitor_count, rdpMonitor
+ {
+ 	RdpPeerContext *peerCtx = (RdpPeerContext *)client->context;
+ 
++	if (monitor_count > 0)
++		disp_preserve_monitor_scale_factors(peerCtx->rdpBackend,
++						    monitors,
++						    (uint32_t)monitor_count);
++
+ 	if (!disp_monitor_sanity_check_layout(peerCtx, monitors, monitor_count))
+ 		return true;
+ 
+@@ -342,11 +548,11 @@ to_weston_coordinate(RdpPeerContext *peerContext, int32_t *x, int32_t *y, uint32
  			sx -= head->config.x;
  			sy -= head->config.y;
  			/* scale x/y to client output space. */
@@ -352,7 +560,7 @@ index 693e2f0e..6e126081 100644
  			}
  			/* translate x/y to offset from this output on weston space. */
  			sx += output->x;
-@@ -379,12 +410,12 @@ to_client_coordinate(RdpPeerContext *peerContext, struct weston_output *output,
+@@ -379,12 +585,12 @@ to_client_coordinate(RdpPeerContext *peerContext, struct weston_output *output,
  		sx -= output->x;
  		sy -= output->y;
  		/* scale x/y to client output space. */
@@ -370,10 +578,10 @@ index 693e2f0e..6e126081 100644
  		/* translate x/y to offset from this output on client space. */
  		sx += head->config.x;
 diff --git a/libweston/backend-rdp/rdprail.c b/libweston/backend-rdp/rdprail.c
-index 2240b945..91e7edba 100644
+index a1234456..db657a13 100644
 --- a/libweston/backend-rdp/rdprail.c
 +++ b/libweston/backend-rdp/rdprail.c
-@@ -364,12 +364,17 @@ rail_client_SnapArrange_callback(bool freeOnly, void *arg)
+@@ -428,12 +428,17 @@ rail_client_SnapArrange_callback(bool freeOnly, void *arg)
  					     &snap_rect.height);
  			/* offset window shadow area as there is no shadow when snapped */
  			/* window_geometry here is last commited geometry */
@@ -395,7 +603,7 @@ index 2240b945..91e7edba 100644
  			api->request_window_snap(surface,
  						 snap_rect.x,
  						 snap_rect.y,
-@@ -445,12 +450,17 @@ rail_client_WindowMove_callback(bool freeOnly, void *arg)
+@@ -509,12 +514,17 @@ rail_client_WindowMove_callback(bool freeOnly, void *arg)
  			if (should_strip_window_shadow(peer_ctx, rail_state)) {
  				/* offset window shadow area */
  				/* window_geometry here is last commited geometry */
@@ -417,7 +625,7 @@ index 2240b945..91e7edba 100644
  			}
  			api->request_window_move(surface,
  						 windowMoveRect.x,
-@@ -1399,6 +1409,7 @@ rdp_rail_update_cursor(struct weston_surface *surface)
+@@ -1463,6 +1473,7 @@ rdp_rail_update_cursor(struct weston_surface *surface)
  				     &newClientPos.height);
  
  	if (newPos.x < 0 || newPos.y < 0 || /* check if negative in weston space */
@@ -425,7 +633,7 @@ index 2240b945..91e7edba 100644
  	    newClientPos.width <= 0 || newClientPos.height <= 0) {
  		isCursorHidden = TRUE;
  		rdp_debug_verbose(b, "CursorUpdate: hidden\n");
-@@ -1445,10 +1456,27 @@ rdp_rail_update_cursor(struct weston_surface *surface)
+@@ -1509,10 +1520,27 @@ rdp_rail_update_cursor(struct weston_surface *surface)
  			return -1;
  		}
  
@@ -455,7 +663,7 @@ index 2240b945..91e7edba 100644
  		pointerUpdate.width = newClientPos.width;
  		pointerUpdate.height = newClientPos.height;
  		pointerUpdate.lengthAndMask = 0;
-@@ -2175,9 +2203,9 @@ rdp_rail_update_window(struct weston_surface *surface,
+@@ -2270,9 +2298,9 @@ rdp_rail_update_window(struct weston_surface *surface,
  
  		if ((surface->width_from_buffer != surface->width) ||
  			(surface->height_from_buffer != surface->height)) {
@@ -468,7 +676,7 @@ index 2240b945..91e7edba 100644
  		}
  
  		static const struct weston_matrix identity = {
-@@ -2206,9 +2234,9 @@ rdp_rail_update_window(struct weston_surface *surface,
+@@ -2301,9 +2329,9 @@ rdp_rail_update_window(struct weston_surface *surface,
  			if (view->transform.enabled)
  				if (memcmp(&view->transform.matrix.d, &identity.d, sizeof(identity.d)) != 0) {
  					if (view->transform.matrix.type != WESTON_MATRIX_TRANSFORM_TRANSLATE) {
@@ -480,7 +688,7 @@ index 2240b945..91e7edba 100644
  					}
  				}
  
-@@ -2233,11 +2261,6 @@ rdp_rail_update_window(struct weston_surface *surface,
+@@ -2328,11 +2356,6 @@ rdp_rail_update_window(struct weston_surface *surface,
  	/* obtain view's global position */
  	numViews = 0;
  	wl_list_for_each(view, &surface->views, surface_link) {
@@ -492,7 +700,7 @@ index 2240b945..91e7edba 100644
  		numViews++;
  		break; /* just handle the first view for this hack */
  	}
-@@ -2248,6 +2271,10 @@ rdp_rail_update_window(struct weston_surface *surface,
+@@ -2343,6 +2366,10 @@ rdp_rail_update_window(struct weston_surface *surface,
  	}
  
  	if (should_strip_window_shadow(peer_ctx, rail_state)) {
@@ -503,7 +711,7 @@ index 2240b945..91e7edba 100644
  		/* drop window shadow area */
  		api->get_window_geometry(surface, &geometry);
  
-@@ -2276,9 +2303,30 @@ rdp_rail_update_window(struct weston_surface *surface,
+@@ -2371,9 +2398,30 @@ rdp_rail_update_window(struct weston_surface *surface,
  					       (geometry.y + geometry.height);
  			window_margin_bottom = max(window_margin_bottom,
  						   RDP_RAIL_WINDOW_RESIZE_MARGIN);
@@ -535,7 +743,7 @@ index 2240b945..91e7edba 100644
  		newClientPos.x += geometry.x;
  		newClientPos.y += geometry.y;
  		newClientPos.width = geometry.width;
-@@ -2306,10 +2354,17 @@ rdp_rail_update_window(struct weston_surface *surface,
+@@ -2401,10 +2449,17 @@ rdp_rail_update_window(struct weston_surface *surface,
  	}
  
  	/* when window move to new output with different scale, refresh all state to client. */
@@ -557,7 +765,7 @@ index 2240b945..91e7edba 100644
  	}
  
  	/* Adjust the Windows size and position on the screen */
-@@ -2624,12 +2679,31 @@ rdp_rail_update_window(struct weston_surface *surface,
+@@ -2732,12 +2787,31 @@ rdp_rail_update_window(struct weston_surface *surface,
  						&content_buffer_height);
  
  		/* scale window geometry to content buffer base */
@@ -595,7 +803,7 @@ index 2240b945..91e7edba 100644
  
  		/* copy buffer represents the buffer allocated to share with RDP client. */
  		/* this can be shared memory buffer or grfx channel surface */
-@@ -2760,11 +2834,19 @@ rdp_rail_update_window(struct weston_surface *surface,
+@@ -2868,11 +2942,19 @@ rdp_rail_update_window(struct weston_surface *surface,
  				damage_box.y2 = content_buffer_height;
  			} else if (damage_box.x2 > 0 && damage_box.y2 > 0) {
  				/* scale damage using surface to buffer matrix */
@@ -620,7 +828,7 @@ index 2240b945..91e7edba 100644
  			}
  			/* damage_box represents damaged area in contentBuffer */
  			/* if it's not remoting window shadow, exclude the area from damage_box */
-@@ -2876,8 +2958,17 @@ rdp_rail_update_window(struct weston_surface *surface,
+@@ -2984,8 +3066,17 @@ rdp_rail_update_window(struct weston_surface *surface,
  				present_buffer.windowId = window_id;
  				present_buffer.bufferId = rail_state->buffer_id;
  				present_buffer.orientation = 0; /* 0, 90, 180 or 270 */
@@ -1195,7 +1403,7 @@ index 3a6d6345..0cb092b5 100644
  
  foreach proto: generated_protocols
 diff --git a/rdprail-shell/shell.c b/rdprail-shell/shell.c
-index cfbf3ef9..a6db5011 100644
+index 1b207ab9..f391f319 100644
 --- a/rdprail-shell/shell.c
 +++ b/rdprail-shell/shell.c
 @@ -546,15 +546,29 @@ shell_send_minmax_info(struct weston_surface *surface)
@@ -1229,7 +1437,7 @@ index cfbf3ef9..a6db5011 100644
  			&maxPosSize, &min_size, &max_size);
  	}
  }
-@@ -2507,19 +2521,53 @@ desktop_surface_removed(struct weston_desktop_surface *desktop_surface,
+@@ -2510,19 +2524,53 @@ desktop_surface_removed(struct weston_desktop_surface *desktop_surface,
  	free(shsurf);
  }
  
@@ -1285,7 +1493,7 @@ index cfbf3ef9..a6db5011 100644
  }
  
  static void
-@@ -2734,12 +2782,15 @@ get_maximized_size(struct shell_surface *shsurf, int32_t *width, int32_t *height
+@@ -2737,12 +2785,15 @@ get_maximized_size(struct shell_surface *shsurf, int32_t *width, int32_t *height
  {
  	struct desktop_shell *shell;
  	pixman_rectangle32_t area;
@@ -1303,7 +1511,7 @@ index cfbf3ef9..a6db5011 100644
  }
  
  static void
-@@ -4234,10 +4285,11 @@ weston_view_set_initial_position(struct shell_surface *shsurf)
+@@ -4242,10 +4293,11 @@ weston_view_set_initial_position(struct shell_surface *shsurf)
  	 */
  	get_output_work_area(shell, target_output, &area);
  	geometry = weston_desktop_surface_get_geometry(shsurf->desktop_surface);
